@@ -1,0 +1,15 @@
+# Phase 6a — Data Collection
+chess>=1.10.0          # PGN parsing, board representation, engine subprocess
+zstandard>=0.21.0      # Lichess PGN files are distributed as .pgn.zst archives
+
+# Phase 6b — Feature Extraction
+numpy>=1.24.0          # Fixed-width record writing and memory-mapped dataset
+
+# Phase 6c — Training Loop (not yet implemented)
+torch>=2.0.0           # PyTorch model, optimizer, DataLoader
+
+# Install for 6a/6b only (no GPU required):
+#   pip install chess zstandard numpy
+#
+# Install for full pipeline (6a–6e):
+#   pip install -r requirements.txt

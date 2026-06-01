@@ -1,0 +1,55 @@
+
+# Build artifacts (CMake / C++)
+
+build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+Makefile
+compile_commands.json
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+
+
+# Python environment / cache
+
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+
+# Training outputs / checkpoints
+
+training/runs/
+training/*.pt
+training/*.bin
+training/*.pgn
+training/*.log
+training/nohup.out
+
+
+# macOS / editor noise
+
+.DS_Store
+.vscode/
+.idea/
+
+
+# Local project notes / progress logs
+
+PROGRESS.md
+progress.md
+Minerva — A Modern Chess Engine with NNUE.md
