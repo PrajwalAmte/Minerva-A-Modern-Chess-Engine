@@ -32,7 +32,7 @@ import chess
 import numpy as np
 import torch
 
-sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).parent.parent / 'core'))
 from model import HalfKPNet, NNUE_FT_IN, NNUE_L1, NNUE_SCALE
 
 SENTINEL          = 0xFFFF
@@ -274,7 +274,7 @@ def _to_tensor(indices: list[int]) -> torch.Tensor:
 
 
 def _load_model(checkpoint: Path) -> HalfKPNet:
-    raw = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    raw = torch.load(checkpoint, map_location="cpu", weights_only=False)
     state_dict = raw.get("model", raw) if isinstance(raw, dict) and "model" in raw else raw
     model = HalfKPNet()
     model.load_state_dict(state_dict)

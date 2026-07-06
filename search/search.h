@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <atomic>
 #include <cmath>
+#include <memory>
 #include <string>
 
 //  Transposition table 
@@ -133,8 +134,18 @@ private:
     int64_t             start_ms_{0};
     int64_t             time_limit_ms_{0};
 
+    // Profiling counters (for performance analysis)
+    uint64_t            tt_hits_{0};
+    uint64_t            tt_misses_{0};
+    uint64_t            qsearch_nodes_{0};
+    uint64_t            beta_cutoffs_{0};
+    uint64_t            first_move_cutoffs_{0};
+
     // Move played at each ply — used to look up countermoves
     Move move_stack_[MAX_PLY]{};
+
+    // Excluded move for singular extension verification
+    Move excluded_move_{};
 
     // Two killer slots per ply
     Move killers_[MAX_PLY][2]{};
@@ -145,6 +156,9 @@ private:
     // History and counter-history (butterfly boards: [from][to])
     int history_[2][64][64]{};            // [color][from][to]
     int capture_history_[12][64][6]{};    // [piece][to][captured_type]
+
+    // Search stack (heap-allocated for thread safety with many threads)
+    std::unique_ptr<StateInfo[]> si_stack_;
 
     // Precomputed LMR reduction table: reductions_[depth][move_index]
     static int reductions_[64][64];

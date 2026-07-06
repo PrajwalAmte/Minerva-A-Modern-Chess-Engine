@@ -8,6 +8,11 @@
 #include <fstream>
 #include <memory>
 
+#ifdef __x86_64__
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
+
 // Binary weight file format
 //   Offset  Bytes   Field
 //   0       4       Magic 0x4D4E5545 ("MNUE")
@@ -22,6 +27,21 @@
 
 static constexpr uint32_t NNUE_MAGIC   = 0x4D4E5545u;
 static constexpr uint32_t NNUE_VERSION = 1u;
+
+// Runtime AVX2 detection flag
+static bool has_avx2 = false;
+
+// Detect AVX2 support (x86-64 only)
+static bool detect_avx2() {
+#ifdef __x86_64__
+    unsigned int eax, ebx, ecx, edx;
+    if (__get_cpuid_max(0, nullptr) >= 7) {
+        __cpuid_count(1, 0, eax, ebx, ecx, edx);
+        return (ecx & (1 << 28)) != 0;  // AVX2 bit
+    }
+#endif
+    return false;
+}
 
 // FNV-1a 64-bit hash of architecture constants.
 // Changing any constant invalidates existing weight files.
@@ -62,6 +82,13 @@ void nnue_free() {
 }
 
 bool nnue_load(const std::string& path) {
+    // Detect AVX2 on first load
+    static bool detected = false;
+    if (!detected) {
+        has_avx2 = detect_avx2();
+        detected = true;
+    }
+    
     std::ifstream f(path, std::ios::binary);
     if (!f) {
         std::fprintf(stderr, "nnue_load: cannot open '%s'\n", path.c_str());
@@ -114,10 +141,62 @@ bool nnue_load(const std::string& path) {
     return true;
 }
 
+// AVX2-optimized accumulator refresh
+#ifdef __x86_64__
+static void nnue_refresh_avx2(const Position& pos, NNUEAccumulator& acc) {
+    // Seed with biases using AVX2
+    constexpr int CHUNKS = NNUE_L1 / 16;  // 512 / 16 = 32 chunks
+    for (int i = 0; i < CHUNKS; ++i) {
+        __m256i bias = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&g_weights->ft_biases[i * 16]));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(&acc.white[i * 16]), bias);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(&acc.black[i * 16]), bias);
+    }
+
+    const Square wksq = pos.king_square(WHITE);
+    const Square bksq = pos.king_square(BLACK);
+
+    for (int c = WHITE; c <= BLACK; ++c) {
+        const Color col = static_cast<Color>(c);
+        for (int pt = PAWN; pt <= QUEEN; ++pt) {
+            const PieceType ptype = static_cast<PieceType>(pt);
+            for (Bitboard b = pos.pieces(col, ptype); b; ) {
+                const Square sq = pop_lsb(b);
+
+                const int wi = halfkp_index(WHITE, wksq, sq, ptype, col);
+                const int bi = halfkp_index(BLACK, bksq, sq, ptype, col);
+
+                const int16_t* wcol = g_weights->ft_weights[wi];
+                const int16_t* bcol = g_weights->ft_weights[bi];
+
+                // Add weight columns using AVX2 (16 int16 per 256-bit register)
+                for (int i = 0; i < CHUNKS; ++i) {
+                    __m256i wacc = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&acc.white[i * 16]));
+                    __m256i ww   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&wcol[i * 16]));
+                    wacc = _mm256_add_epi16(wacc, ww);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(&acc.white[i * 16]), wacc);
+
+                    __m256i bacc = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&acc.black[i * 16]));
+                    __m256i bw   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&bcol[i * 16]));
+                    bacc = _mm256_add_epi16(bacc, bw);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(&acc.black[i * 16]), bacc);
+                }
+            }
+        }
+    }
+}
+#endif
+
 // Build the L1 accumulator from scratch.
 // Initialises both perspectives with FT biases, then adds the FT weight column
 // for every non-king piece on the board.
 void nnue_refresh(const Position& pos, NNUEAccumulator& acc) {
+#ifdef __x86_64__
+    if (has_avx2) {
+        nnue_refresh_avx2(pos, acc);
+        return;
+    }
+#endif
+    // Scalar fallback
     // Seed with biases
     std::memcpy(acc.white, g_weights->ft_biases, NNUE_L1 * sizeof(int16_t));
     std::memcpy(acc.black, g_weights->ft_biases, NNUE_L1 * sizeof(int16_t));

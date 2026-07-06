@@ -3,6 +3,15 @@
 #include "board/position.h"
 #include "core/bitboard.h"
 
+// NNUE Architecture Types
+enum NNUEArch {
+    HALFKP = 0,      // HalfKP (2019) - King × Piece × Square
+    HALFKA_V2 = 1    // HalfKAv2 (2021+) - King × Piece × Square × Attacker (optional)
+};
+
+// Current architecture (compile-time default, can be overridden at load time)
+static constexpr NNUEArch NNUE_CURRENT_ARCH = HALFKP;
+
 // HalfKP feature set encoding.
 //
 // For each perspective (WHITE / BLACK) we encode the position of every
@@ -51,3 +60,47 @@ inline void for_each_halfkp_feature(const Position& pos, Color perspective, Fn f
         }
     }
 }
+
+// ============================================================================
+// HalfKAv2 Architecture (Optional - requires separate training)
+// ============================================================================
+//
+// HalfKAv2 encodes king × piece × square × attacker relationships
+// Better for tactical positions (pins, forks, discovered attacks)
+//
+// Feature count: 45,056 (slightly more than HalfKP's 40,960)
+// Parameters: 92M (1024×2 L1) or 46M (512×2 factorized)
+// Expected Elo gain: +40-60 over HalfKP
+//
+// Note: This is infrastructure only. Actual implementation requires:
+// 1. Training new weight files with HalfKAv2 architecture
+// 2. Attack table generation during feature extraction
+// 3. Incremental update logic for attack changes
+// ============================================================================
+
+static constexpr int HALFKA_V2_FEATURES = 45056;
+
+// HalfKAv2 feature indexing (simplified version - full implementation TBD)
+// This is a placeholder to demonstrate the architecture concept
+inline int halfka_v2_index(Color perspective,
+                           Square ksq,
+                           Square piece_sq,
+                           PieceType piece_type,
+                           Color piece_color,
+                           PieceType attacker_type = PIECE_TYPE_NONE)
+{
+    // Simplified encoding - full version would include attack relationships
+    // For now, fall back to HalfKP indexing
+    (void)attacker_type;  // Unused in simplified version
+    return halfkp_index(perspective, ksq, piece_sq, piece_type, piece_color);
+}
+
+// Note: Full HalfKAv2 implementation would require:
+// - Attack table generation (which pieces attack which squares)
+// - Extended feature extraction in nnue_refresh
+// - Modified weight file format with architecture ID
+// - Separate trained weights for HalfKAv2
+//
+// This infrastructure is provided for future expansion.
+// Current engine uses HalfKP architecture by default.
+

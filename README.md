@@ -17,68 +17,112 @@ A UCI-compliant chess engine built in C++20 with NNUE (Efficiently Updatable Neu
 
 ## Architecture
 
+### System Overview
+
 ```mermaid
 graph TB
-    subgraph "Engine Core (C++20)"
-        UCI[UCI Protocol Handler]
-        Search[Search Controller]
-        MoveGen[Move Generator]
-        Eval[Evaluation]
-        TT[Transposition Table]
-        Board[Board Representation]
-        
-        UCI --> Search
-        Search --> TT
-        Search --> MoveGen
-        Search --> Eval
-        MoveGen --> Board
-        Eval --> Board
-    end
+    GUI[Chess GUI<br/>Arena, Cute Chess, etc.]
+    UCI[UCI Protocol]
+    Engine[Minerva Engine]
+    Search[Search Engine]
+    Eval[Evaluation]
+    MoveGen[Move Generation]
     
-    subgraph "Evaluation System"
-        Classical[Classical Eval<br/>Material, PST, Mobility,<br/>King Safety, etc.]
-        NNUE[NNUE Evaluator<br/>HalfKP Architecture<br/>40960→512→32→1]
-        Weights[Weight File<br/>MNUE Binary Format]
-        
-        Eval --> Classical
-        Eval --> NNUE
-        NNUE -.loads.-> Weights
-    end
+    GUI <-->|UCI Commands| UCI
+    UCI --> Engine
+    Engine --> Search
+    Search --> MoveGen
+    Search --> Eval
     
-    subgraph "Training Pipeline (Python)"
-        Extract[Data Extraction<br/>Lichess PGN → Binary]
-        Features[Feature Engineering<br/>FEN → HalfKP Indices]
-        Train[Training Loop<br/>PyTorch + WDL Loss]
-        Quantize[Quantization<br/>float32 → int16/int8]
-        Verify[Verification<br/>C++ vs Python]
-        
-        Extract --> Features
-        Features --> Train
-        Train --> Quantize
-        Quantize --> Verify
-        Verify -.produces.-> Weights
-    end
+    style Engine fill:#f5ffe1
+    style Search fill:#ffe1f5
+    style Eval fill:#e1f5ff
+```
+
+### Search Architecture
+
+```mermaid
+graph TB
+    Search[Alpha-Beta Search<br/>Iterative Deepening]
+    TT[Transposition Table<br/>16-byte Entry]
+    MoveGen[Move Generator]
+    MoveOrder[Move Ordering]
+    Pruning[Pruning & Reductions]
+    QSearch[Quiescence Search]
+    Eval[Evaluation]
     
-    subgraph "Move Generation"
-        MoveGen --> Attacks[Attack Tables<br/>Pawn, Knight, King]
-        MoveGen --> Magic[Magic Bitboards<br/>Rook, Bishop, Queen]
-        MoveGen --> Legal[Legal Move Filter]
-    end
+    Search --> TT
+    Search --> MoveGen
+    Search --> MoveOrder
+    Search --> Pruning
+    Search --> QSearch
+    QSearch --> Eval
     
-    subgraph "Search Enhancements"
-        Search --> Killers[Killer Moves]
-        Search --> History[History Heuristic]
-        Search --> Counter[Countermove Table]
-        Search --> SEE[Static Exchange Eval]
-        Search --> Aspiration[Aspiration Windows]
-        Search --> LMR[Late Move Reductions]
-        Search --> NMP[Null Move Pruning]
-        Search --> QSearch[Quiescence Search]
-    end
+    MoveOrder --> Killers[Killer Moves]
+    MoveOrder --> History[History Heuristic]
+    MoveOrder --> Counter[Countermove Table]
+    MoveOrder --> SEE[Static Exchange Eval]
+    
+    Pruning --> Aspiration[Aspiration Windows]
+    Pruning --> LMR[Late Move Reductions]
+    Pruning --> NMP[Null Move Pruning]
+    
+    style Search fill:#ffe1f5
+    style TT fill:#e1f5ff
+    style Eval fill:#e1f5ff
+```
+
+### Evaluation System
+
+```mermaid
+graph LR
+    Position[Board Position]
+    Eval[Evaluator]
+    Classical[Classical<br/>Material, PST<br/>Mobility, Safety]
+    NNUE[NNUE<br/>HalfKP Net<br/>40960→512→32→1]
+    Weights[weights_v0.bin<br/>MNUE Format]
+    Score[Centipawn Score]
+    
+    Position --> Eval
+    Eval --> Classical
+    Eval --> NNUE
+    Weights -.loaded by.-> NNUE
+    Classical --> Score
+    NNUE --> Score
     
     style NNUE fill:#e1f5ff
+    style Classical fill:#f5ffe1
+```
+
+### Training Pipeline
+
+```mermaid
+graph TB
+    PGN[Lichess PGN<br/>≥2200 Elo Games]
+    Extract[extract.py<br/>Filter & Parse]
+    Dataset[Binary Dataset<br/>MDTA Format]
+    Features[features.py<br/>HalfKP Encoding]
+    FeatureFile[Feature File<br/>MFTS Format]
+    Train[train.py<br/>PyTorch + WDL Loss]
+    Model[Trained Model<br/>float32 weights]
+    Quantize[quantize.py<br/>→ int16/int8]
+    Weights[weights_v0.bin<br/>MNUE Format]
+    Verify[verify.py<br/>C++ vs Python]
+    Engine[Minerva Engine]
+    
+    PGN --> Extract
+    Extract --> Dataset
+    Dataset --> Features
+    Features --> FeatureFile
+    FeatureFile --> Train
+    Train --> Model
+    Model --> Quantize
+    Quantize --> Weights
+    Weights --> Verify
+    Verify --> Engine
+    
     style Train fill:#ffe1f5
-    style Search fill:#f5ffe1
+    style Weights fill:#e1f5ff
 ```
 
 ## Quick Start
@@ -138,12 +182,20 @@ pip install -r training/requirements.txt
 cd training
 bash run_pipeline.sh
 
-# Train the network
-python train.py --data features_1800.bin --run-dir runs/v0 --epochs 10
+# Train the network (M1-optimized, saves everything to external SSD)
+python train.py \
+  --data "/Volumes/Extreme SSD/minerva-data/features_2200.bin" \
+  --run-dir "/Volumes/Extreme SSD/minerva-data/runs/v1" \
+  --epochs 50 --notify
 
 # Quantize and verify
-python quantize.py --checkpoint runs/v0/weights_v0_f32.pt --output weights_v0.bin
-python verify.py --bin weights_v0.bin --checkpoint runs/v0/weights_v0_f32.pt --engine ../build/explain
+python quantize.py \
+  --checkpoint "/Volumes/Extreme SSD/minerva-data/runs/v1/best.pt" \
+  --output "/Volumes/Extreme SSD/minerva-data/weights_v1.bin"
+python verify.py \
+  --bin "/Volumes/Extreme SSD/minerva-data/weights_v1.bin" \
+  --checkpoint "/Volumes/Extreme SSD/minerva-data/runs/v1/best.pt" \
+  --engine ../build/explain
 ```
 
 ## Project Structure
@@ -265,6 +317,7 @@ MIT License — see [LICENSE](LICENSE) file for details.
 ## Acknowledgments
 
 - **Stockfish** — Reference implementation and search techniques
+- **Chess Programming** — chessprogramming.org knowledge base and algorithm references
 - **Lichess** — Open PGN database for training data
 - **python-chess** — PGN parsing and position manipulation
 - **PyTorch** — Neural network training framework

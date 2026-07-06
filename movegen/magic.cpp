@@ -4,6 +4,11 @@
 #include <random>
 #include <cstring>
 
+#ifdef __x86_64__
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
+
 // Internal types
 struct MagicEntry {
     Bitboard  mask;
@@ -20,6 +25,27 @@ static Bitboard bishop_table[5248];
 
 static MagicEntry rook_magics[64];
 static MagicEntry bishop_magics[64];
+
+// BMI2/PEXT support detection
+namespace Magics {
+    bool has_pext = false;
+}
+
+// PEXT attack tables (only populated when BMI2 is available)
+static Bitboard rook_pext_table[64][4096];
+static Bitboard bishop_pext_table[64][512];
+
+// CPU feature detection (x86-64 only)
+static bool detect_pext() {
+#ifdef __x86_64__
+    unsigned int eax, ebx, ecx, edx;
+    if (__get_cpuid_max(0, nullptr) >= 7) {
+        __cpuid_count(7, 0, eax, ebx, ecx, edx);
+        return (ebx & (1 << 8)) != 0;  // BMI2 bit
+    }
+#endif
+    return false;
+}
 
 // Slow (reference) ray-caster — used only during precomputation
 static Bitboard slow_slider(int sq, Bitboard occ, int dr, int df) {
@@ -156,11 +182,25 @@ void init() {
 }
 
 Bitboard bishop_attacks(Square sq, Bitboard occupancy) {
+#ifdef __x86_64__
+    if (Magics::has_pext) {
+        const MagicEntry& e = bishop_magics[sq];
+        unsigned idx = _pext_u64(occupancy, e.mask);
+        return bishop_pext_table[sq][idx];
+    }
+#endif
     const MagicEntry& e = bishop_magics[sq];
     return e.attacks[((occupancy & e.mask) * e.magic) >> e.shift];
 }
 
 Bitboard rook_attacks(Square sq, Bitboard occupancy) {
+#ifdef __x86_64__
+    if (Magics::has_pext) {
+        const MagicEntry& e = rook_magics[sq];
+        unsigned idx = _pext_u64(occupancy, e.mask);
+        return rook_pext_table[sq][idx];
+    }
+#endif
     const MagicEntry& e = rook_magics[sq];
     return e.attacks[((occupancy & e.mask) * e.magic) >> e.shift];
 }
@@ -171,6 +211,10 @@ Bitboard rook_attacks(Square sq, Bitboard occupancy) {
 namespace Magics {
 
 void init() {
+    // Detect BMI2/PEXT support
+    has_pext = detect_pext();
+    
+    // Always build magic tables (needed for non-x86 or when PEXT unavailable)
     int roff = 0, boff = 0;
     for (int sq = 0; sq < 64; ++sq) {
         build_magic(sq, true,  rook_magics[sq],   rook_table   + roff);
@@ -179,6 +223,35 @@ void init() {
         build_magic(sq, false, bishop_magics[sq], bishop_table + boff);
         boff += 1 << popcount(make_bishop_mask(sq));
     }
+    
+    // If BMI2 available, build PEXT tables
+    if (has_pext) {
+        for (int sq = 0; sq < 64; ++sq) {
+            Bitboard rook_mask = rook_magics[sq].mask;
+            Bitboard bishop_mask = bishop_magics[sq].mask;
+            
+            // Enumerate all subset occupancies for rook
+            Bitboard occ = 0;
+            do {
+#ifdef __x86_64__
+                unsigned idx = _pext_u64(occ, rook_mask);
+                rook_pext_table[sq][idx] = slow_rook(sq, occ);
+#endif
+                occ = (occ - 1) & rook_mask;
+            } while (occ);
+            
+            // Enumerate all subset occupancies for bishop
+            occ = 0;
+            do {
+#ifdef __x86_64__
+                unsigned idx = _pext_u64(occ, bishop_mask);
+                bishop_pext_table[sq][idx] = slow_bishop(sq, occ);
+#endif
+                occ = (occ - 1) & bishop_mask;
+            } while (occ);
+        }
+    }
+    
     Attacks::init();
 }
 

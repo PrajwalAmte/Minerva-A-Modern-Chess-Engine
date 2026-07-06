@@ -385,9 +385,9 @@ int Searcher::alphabeta(Position& pos, int depth, int alpha, int beta,
         if (depth == 1 && static_eval + 300 < alpha)
             return quiescence(pos, alpha, beta, ply, si_stack);
 
-        // Futility pruning
-        static constexpr int futility_margins[5] = { 0, 100, 200, 300, 400 };
-        if (depth <= 4 && static_eval - futility_margins[depth] >= beta && has_pieces)
+        // Extended futility pruning (reverse futility)
+        static constexpr int futility_margins[8] = { 0, 100, 200, 350, 550, 800, 1100, 1450 };
+        if (depth <= 7 && static_eval - futility_margins[depth] >= beta && has_pieces)
             return static_eval;
 
         // Adaptive null move pruning
@@ -430,6 +430,34 @@ int Searcher::alphabeta(Position& pos, int depth, int alpha, int beta,
         }
     }
 
+    // Singular extensions: if TT move is significantly better than all alternatives, extend it
+    int extension = 0;
+    if (tt_hit && tt_move.is_valid() && depth >= 8 && !in_check && tte.flag == TT_EXACT) {
+        int r_beta = tte.score - 2 * depth;
+        int r_depth = (depth - 1) / 2;
+        
+        // Temporarily exclude the TT move and search at reduced depth
+        excluded_move_ = tt_move;
+        int se_score = alphabeta(pos, r_depth, r_beta - 1, r_beta, ply, si_stack, cut_node);
+        excluded_move_ = Move();
+        
+        // If no alternative comes close, the TT move is singular
+        if (se_score < r_beta) {
+            extension = 1;
+        }
+    }
+
+    // ProbCut: at high depth, if shallow search shows score >> beta, prune aggressively
+    if (!is_root && depth >= 5 && !in_check && std::abs(beta) < Eval::MATE - MAX_PLY) {
+        int pb_beta = beta + 200;
+        int pb_depth = depth - 4;
+        int pb_score = alphabeta(pos, pb_depth, pb_beta - 1, pb_beta, ply, si_stack, !cut_node);
+        
+        if (pb_score >= pb_beta) {
+            return pb_score;
+        }
+    }
+
     MoveList list;
     generate_legal(pos, list);
 
@@ -442,6 +470,7 @@ int Searcher::alphabeta(Position& pos, int depth, int alpha, int beta,
     int   best_score = -Eval::INF;
     TTFlag tt_flag   = TT_ALPHA;
     int   moves_done = 0;
+    int   cutoff_count = 0;  // Multi-cut pruning tracker
 
     // Quiet moves searched before any cutoff (for history malus)
     Move quiets_tried[64];
@@ -449,6 +478,11 @@ int Searcher::alphabeta(Position& pos, int depth, int alpha, int beta,
 
     for (int i = 0; i < list.size; ++i) {
         Move m = list.moves[i];
+
+        // Skip excluded move during singular extension verification
+        if (excluded_move_.is_valid() && m == excluded_move_)
+            continue;
+
         const bool is_quiet = !m.is_capture() && !m.is_promotion() && !m.is_en_passant();
 
         // Late move count pruning
@@ -467,7 +501,8 @@ int Searcher::alphabeta(Position& pos, int depth, int alpha, int beta,
         if (is_quiet && quiets_count < 64)
             quiets_tried[quiets_count++] = m;
 
-        int new_depth = depth - 1;
+        // Apply singular extension to TT move
+        int new_depth = depth - 1 + (extension && m == tt_move ? 1 : 0);
         int score;
 
         if (i == 0) {
@@ -504,6 +539,13 @@ int Searcher::alphabeta(Position& pos, int depth, int alpha, int beta,
         }
 
         if (score >= beta) {
+            ++cutoff_count;
+            
+            // Multi-cut pruning: if 3+ moves cause beta cutoffs, position is too good
+            if (!is_root && depth >= 6 && cutoff_count >= 3) {
+                return beta;
+            }
+            
             if (is_quiet) {
                 // Update killers
                 if (killers_[ply][0] != m) {
@@ -544,11 +586,15 @@ int Searcher::alphabeta(Position& pos, int depth, int alpha, int beta,
 
 Searcher::Searcher(TranspositionTable& tt) : tt_(tt) {
     init_lmr_table();
+    // Allocate search stack on heap for thread safety
+    si_stack_ = std::make_unique<StateInfo[]>(MAX_PLY + 4);
 }
 
 SearchResult Searcher::search(Position& pos, const SearchLimits& limits) {
     stop_.store(false, std::memory_order_relaxed);
     nodes_ = 0;
+    tt_hits_ = tt_misses_ = qsearch_nodes_ = 0;
+    beta_cutoffs_ = first_move_cutoffs_ = 0;
     std::memset(killers_,         0, sizeof(killers_));
     std::memset(history_,         0, sizeof(history_));
     std::memset(countermove_,     0, sizeof(countermove_));
@@ -569,7 +615,7 @@ SearchResult Searcher::search(Position& pos, const SearchLimits& limits) {
         time_limit_ms_ = std::min(time_limit_ms_, (int64_t)(our_time * 70 / 100));
     }
 
-    StateInfo si_stack[MAX_PLY + 4];
+    StateInfo* si_stack = si_stack_.get();
 
     SearchResult result;
     result.best_move = NULL_MOVE;

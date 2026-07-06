@@ -15,9 +15,14 @@
 //           attack = entry.attacks[index]
 //
 // Call Magics::init() once at startup before any move generation.
+//
+// BMI2/PEXT optimization: On x86-64 CPUs with BMI2, uses PEXT instruction
+// for direct index computation, eliminating the multiply-shift step.
 
 namespace Magics {
 
 void init();  // precomputes all tables; also calls Attacks::init()
+
+extern bool has_pext;  // runtime BMI2 detection flag
 
 } // namespace Magics

@@ -3,11 +3,27 @@
 #include "movegen/magic.h"
 #include "core/zobrist.h"
 #include "search/search.h"
+#include "search/book.h"
+#include "search/syzygy.h"
+#include "search/personality.h"
 #include "nnue/nnue.h"
 #include <iostream>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
+#include <memory>
+#include <atomic>
+
+// Global UCI options
+static int g_num_threads = 1;
+
+// Worker thread structure for Lazy SMP
+struct WorkerThread {
+    std::thread thread;
+    std::unique_ptr<Searcher> searcher;
+    SearchResult result;
+};
 
 static void uci_loop() {
     Position pos;
@@ -17,8 +33,8 @@ static void uci_loop() {
     pos.set_startpos(states[si_idx]);
 
     TranspositionTable tt(64);   // 64 MB transposition table
-    Searcher           searcher(tt);
-    std::thread        search_thread;
+    std::vector<WorkerThread> workers;
+    std::atomic<bool> search_active{false};
 
     std::string line, token;
     while (std::getline(std::cin, line)) {
@@ -29,7 +45,14 @@ static void uci_loop() {
             std::cout << "id name Minerva\n";
             std::cout << "id author Minerva Project\n";
             std::cout << "option name Hash type spin default 64 min 1 max 2048\n";
+            std::cout << "option name Threads type spin default 1 min 1 max 64\n";
             std::cout << "option name NNUEFile type string default <empty>\n";
+            std::cout << "option name OwnBook type check default true\n";
+            std::cout << "option name BookFile type string default <empty>\n";
+            std::cout << "option name SyzygyPath type string default <empty>\n";
+            std::cout << "option name SyzygyProbeDepth type spin default 1 min 1 max 100\n";
+            std::cout << "option name SyzygyProbeLimit type spin default 7 min 0 max 7\n";
+            std::cout << "option name Personality type combo default Default var Default var Aggressive var Positional var Defensive\n";
             std::cout << "uciok\n";
 
         } else if (token == "isready") {
@@ -105,8 +128,12 @@ static void uci_loop() {
 
         } else if (token == "go") {
             // Stop any running search first
-            searcher.stop();
-            if (search_thread.joinable()) search_thread.join();
+            search_active.store(false);
+            for (auto& worker : workers) {
+                if (worker.searcher) worker.searcher->stop();
+                if (worker.thread.joinable()) worker.thread.join();
+            }
+            workers.clear();
 
             SearchLimits limits;
 
@@ -145,14 +172,32 @@ static void uci_loop() {
                 }
             }
 
-            // Launch search in a background thread so the UCI loop stays
-            // responsive to "stop" commands.
-            {
-                Position pos_copy = pos;   // capture by value
-                search_thread = std::thread([pos_copy, limits, &searcher, &tt]() mutable {
-                    SearchResult result = searcher.search(pos_copy, limits);
-                    std::cout << "bestmove " << move_to_uci(result.best_move) << "\n";
+            // Check opening book first
+            if (Book::g_use_own_book) {
+                Move book_move = Book::g_book.probe(pos, true);
+                if (book_move.is_valid()) {
+                    std::cout << "bestmove " << move_to_uci(book_move) << "\n";
                     std::cout.flush();
+                    goto next_command;
+                }
+            }
+
+            // Launch multiple worker threads (Lazy SMP)
+            search_active.store(true);
+            workers.resize(g_num_threads);
+            
+            for (int i = 0; i < g_num_threads; ++i) {
+                workers[i].searcher = std::make_unique<Searcher>(tt);
+                Position pos_copy = pos;   // capture by value
+                
+                workers[i].thread = std::thread([i, pos_copy, limits, &workers]() mutable {
+                    workers[i].result = workers[i].searcher->search(pos_copy, limits);
+                    
+                    // Only thread 0 prints the bestmove
+                    if (i == 0) {
+                        std::cout << "bestmove " << move_to_uci(workers[0].result.best_move) << "\n";
+                        std::cout.flush();
+                    }
                 });
             }
 
@@ -165,6 +210,8 @@ static void uci_loop() {
             if (name == "Hash") {
                 int mb = std::stoi(value);
                 tt = TranspositionTable(mb);
+            } else if (name == "Threads") {
+                g_num_threads = std::max(1, std::min(64, std::stoi(value)));
             } else if (name == "NNUEFile") {
                 if (value.empty() || value == "<empty>") {
                     nnue_free();
@@ -173,18 +220,57 @@ static void uci_loop() {
                 } else {
                     std::cout << "info string NNUE loaded: " << value << "\n";
                 }
+            } else if (name == "OwnBook") {
+                Book::g_use_own_book = (value == "true");
+            } else if (name == "BookFile") {
+                Book::g_book_file = value;
+                if (!value.empty() && value != "<empty>") {
+                    if (Book::g_book.load(value)) {
+                        std::cout << "info string Book loaded: " << value << "\n";
+                    } else {
+                        std::cout << "info string Book load failed: " << value << "\n";
+                    }
+                } else {
+                    Book::g_book.close();
+                }
+            } else if (name == "SyzygyPath") {
+                if (!value.empty() && value != "<empty>") {
+                    if (Syzygy::init(value)) {
+                        std::cout << "info string Syzygy initialized: " << value << "\n";
+                    } else {
+                        std::cout << "info string Syzygy init failed: " << value << "\n";
+                    }
+                } else {
+                    Syzygy::close();
+                }
+            } else if (name == "SyzygyProbeDepth") {
+                Syzygy::g_probe_depth = std::stoi(value);
+            } else if (name == "SyzygyProbeLimit") {
+                Syzygy::g_probe_limit = std::max(0, std::min(7, std::stoi(value)));
+            } else if (name == "Personality") {
+                if (Personality::load_profile_by_name(value)) {
+                    std::cout << "info string Personality set to: " << Personality::get_current_profile_name() << "\n";
+                } else {
+                    std::cout << "info string Unknown personality: " << value << "\n";
+                }
             }
 
         } else if (token == "stop") {
-            searcher.stop();
-            if (search_thread.joinable()) search_thread.join();
+            search_active.store(false);
+            for (auto& worker : workers) {
+                if (worker.searcher) worker.searcher->stop();
+                if (worker.thread.joinable()) worker.thread.join();
+            }
 
         } else if (token == "d") {
             std::cout << pos.to_string();
 
         } else if (token == "quit") {
-            searcher.stop();
-            if (search_thread.joinable()) search_thread.join();
+            search_active.store(false);
+            for (auto& worker : workers) {
+                if (worker.searcher) worker.searcher->stop();
+                if (worker.thread.joinable()) worker.thread.join();
+            }
             break;
         }
 
@@ -196,6 +282,7 @@ static void uci_loop() {
 int main() {
     Zobrist::init();
     Magics::init();
+    Personality::init();
     uci_loop();
     return 0;
 }

@@ -50,6 +50,9 @@ target_link_libraries(eval PUBLIC nnue)
 
 add_library(search_lib STATIC
     search/search.cpp
+    search/book.cpp
+    search/syzygy.cpp
+    search/personality.cpp
 )
 target_link_libraries(search_lib PUBLIC eval nnue board movegen core)
 
