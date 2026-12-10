@@ -1,5 +1,5 @@
 """
-training/model.py — Phase 6c: HalfKP Network (float32)
+training/core/model.py — HalfKP network (float32)
 
 Defines HalfKPNet — the float32 training-time version of the network that
 will be quantized and exported to the C++ engine's MNUE binary format.
@@ -7,15 +7,13 @@ will be quantized and exported to the C++ engine's MNUE binary format.
 Architecture (mirrors nnue/nnue.h constants exactly):
   Input:   40,960 sparse HalfKP features per perspective
   FT:      Embedding(40960, 512) + bias → ClippedReLU [0, 1]  (per perspective)
-  L1 cat:  concatenate [white_acc | black_acc] → 1,024 wide
-  L2:      Linear(1024, 32) → ClippedReLU [0, 1]
-  L3:      Linear(32, 1) → scalar (White-perspective, centipawn-scale)
+  L1 cat:  concatenate [side to move | other] -> 1,024 wide
+  L2:      Linear(1024, 32) -> ClippedReLU [0, 1]
+  L3:      Linear(32, 1), then x NNUE_SCALE -> centipawns for the side to move
 
-Training vs inference ordering:
-  This model always concatenates [white | black], producing a White-perspective
-  centipawn score. The C++ engine currently orders [stm | opp] in nnue_forward.
-  When quantize.py exports weights, it notes this change; the C++ engine applies
-  a sign flip for Black-to-move positions: score = (stm==WHITE) ? raw : -raw.
+The output layer works in units of NNUE_SCALE.  Producing centipawns directly
+would need weights in the hundreds, which the optimizer cannot reach within a
+run, so the network's range ends up capped.
 
 ClippedReLU in float vs int:
   The C++ accumulator uses int16 and clamps to [0, 127].
@@ -52,16 +50,15 @@ class HalfKPNet(nn.Module):
     """HalfKP network in float32 — training-time architecture.
 
     Forward call signature:
-        output = model(white_features, black_features)
-        output : float32 tensor of shape [B] — White-perspective score
+        output = model(us_features, them_features)
+        output : float32 tensor of shape [B] — score for the side to move
 
     Args:
-        white_features: int32 tensor [B, 32]  — HalfKP indices, SENTINEL for padding
-        black_features: int32 tensor [B, 32]  — HalfKP indices, SENTINEL for padding
+        us_features: int32 tensor [B, 32]  — HalfKP indices, SENTINEL for padding
+        them_features: int32 tensor [B, 32]  — HalfKP indices, SENTINEL for padding
 
     Returns:
-        Scalar score per sample, approximately in centipawns (White-perspective).
-        Positive = White winning, negative = Black winning.
+        Scalar score per sample in centipawns; positive = side to move ahead.
     """
 
     def __init__(self) -> None:
@@ -117,24 +114,23 @@ class HalfKPNet(nn.Module):
 
     def forward(
         self,
-        white_features: torch.Tensor,
-        black_features: torch.Tensor,
+        us_features: torch.Tensor,
+        them_features: torch.Tensor,
     ) -> torch.Tensor:
-        """Return White-perspective centipawn-scale scores for a batch.
+        """Return centipawn scores (side to move) for a batch.
 
-        Concatenation order is always [white | black].  See module docstring
-        for the note on inference-time sign flipping.
+        Concatenation order is [side to move | other].
         """
-        white_acc = self._accumulate(white_features)   # [B, L1]
-        black_acc = self._accumulate(black_features)   # [B, L1]
+        us_acc = self._accumulate(us_features)   # [B, L1]
+        them_acc = self._accumulate(them_features)   # [B, L1]
 
         l1 = torch.cat([
-            clipped_relu(white_acc),
-            clipped_relu(black_acc),
+            clipped_relu(us_acc),
+            clipped_relu(them_acc),
         ], dim=1)  # [B, 2*L1]
 
         l2_out = clipped_relu(self.l2(l1))    # [B, L2]
-        out = self.l3(l2_out).squeeze(1)      # [B]
+        out = self.l3(l2_out).squeeze(1) * NNUE_SCALE   # [B], centipawns
         return out
 
     

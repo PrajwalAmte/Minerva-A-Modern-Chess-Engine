@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
 """
-training/verify.py — Phase 6d: Quantization Verification
+training/utils/verify.py — quantization verification
 
 Compares the C++ engine's NNUE output against the float32 Python model on a
-set of curated test positions.  Both scores are converted to White-perspective
-before comparison so the quantization error budget (≤ 5 cp max) is meaningful.
+set of curated test positions.  Both report the score for the side to move; the
+quantization error budget is 5 cp max.
 
 Requirements:
-  - weights_v0.bin  (output of quantize.py)
-  - weights_v0_f32.pt  (float32 checkpoint from train.py)
+  - minerva.nnue  (output of quantize.py)
+  - best.pt  (float32 checkpoint from train.py)
   - ./build/explain  (compiled C++ explain binary)
 
 Usage:
-    python verify.py --bin weights_v0.bin \\
-                     --checkpoint runs/v0/weights_v0_f32.pt \\
+    python verify.py --bin minerva.nnue \\
+                     --checkpoint runs/main/best.pt \\
                      --engine ../build/explain
-    python verify.py --bin weights_v0.bin \\
-                     --checkpoint runs/v0/weights_v0_f32.pt \\
+    python verify.py --bin minerva.nnue \\
+                     --checkpoint runs/main/best.pt \\
                      --engine ../build/explain \\
                      --positions extra_fens.txt   # one FEN per line
 """
@@ -194,7 +194,7 @@ TEST_FENS: list[str] = [
     # Pawn break
     "r1bq1rk1/1p2bppp/p1np1n2/4p3/4P3/N1N1BP2/PPPQ2PP/R3KB1R w KQ - 0 11",
     # Endgame — three pawns vs two
-    "8/pp6/8/8/8/8/P1P5/8 w - - 0 1",
+    "4k3/pp6/8/8/8/8/P1P5/4K3 w - - 0 1",
     # Active king endgame
     "8/8/3k4/8/3K4/8/3P4/8 w - - 0 1",
     # Rook behind passed pawn
@@ -244,7 +244,7 @@ _PT_MAP = {
 
 
 def _features_for_fen(fen: str) -> tuple[list[int], list[int]]:
-    """Return (white_indices, black_indices) HalfKP feature lists for a FEN."""
+    """Return (side_to_move_indices, other_indices) HalfKP feature lists."""
     board = chess.Board(fen)
 
     def accumulate(perspective: chess.Color) -> list[int]:
@@ -257,12 +257,13 @@ def _features_for_fen(fen: str) -> tuple[list[int], list[int]]:
                 continue
             pt_idx = _PT_MAP[piece.piece_type]
             is_opp = 0 if piece.color == perspective else 1
-            idx = ksq * 640 + (pt_idx * 2 + is_opp) * 64 + sq
+            flip = 56 if perspective == chess.BLACK else 0
+            idx = (ksq ^ flip) * 640 + (pt_idx * 2 + is_opp) * 64 + (sq ^ flip)
             assert 0 <= idx < NNUE_FT_IN, f"Index {idx} out of range"
             indices.append(idx)
         return indices
 
-    return accumulate(chess.WHITE), accumulate(chess.BLACK)
+    return accumulate(board.turn), accumulate(not board.turn)
 
 
 def _to_tensor(indices: list[int]) -> torch.Tensor:
@@ -283,7 +284,7 @@ def _load_model(checkpoint: Path) -> HalfKPNet:
 
 
 def _python_score(model: HalfKPNet, fen: str) -> float:
-    """Float32 model output — always White-perspective."""
+    """Float32 model output, from the side to move."""
     wi, bi = _features_for_fen(fen)
     wt = _to_tensor(wi)
     bt = _to_tensor(bi)
@@ -310,10 +311,6 @@ def _cpp_nnue_score(engine: Path, nnue_bin: Path, fen: str) -> float | None:
     return None
 
 
-def _stm_of(fen: str) -> chess.Color:
-    return chess.WHITE if fen.split()[1] == "w" else chess.BLACK
-
-
 def run_verification(
     engine: Path,
     nnue_bin: Path,
@@ -333,22 +330,18 @@ def run_verification(
     failures: list[str] = []
 
     for i, fen in enumerate(fens):
-        py_white = _python_score(model, fen)
-        cpp_stm  = _cpp_nnue_score(engine, nnue_bin, fen)
-        if cpp_stm is None:
+        py  = _python_score(model, fen)
+        cpp = _cpp_nnue_score(engine, nnue_bin, fen)
+        if cpp is None:
             print(f"  [{i+1:3d}] SKIP — C++ parse failed  {fen}")
             continue
-
-        # Both to White-perspective for comparison
-        stm = _stm_of(fen)
-        cpp_white = cpp_stm if stm == chess.WHITE else -cpp_stm
-        err = abs(py_white - cpp_white)
+        err = abs(py - cpp)
         errors.append(err)
 
         status = "OK" if err <= 5.0 else "FAIL"
         if status == "FAIL":
             failures.append(fen)
-        print(f"  [{i+1:3d}] {status}  py={py_white:+7.1f}  cpp={cpp_white:+7.1f}  "
+        print(f"  [{i+1:3d}] {status}  py={py:+7.1f}  cpp={cpp:+7.1f}  "
               f"err={err:4.1f}  {fen[:60]}")
 
     if not errors:
@@ -369,8 +362,8 @@ def run_verification(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Verify MNUE quantization against float model")
-    ap.add_argument("--bin",        required=True, type=Path, help="weights_v0.bin")
-    ap.add_argument("--checkpoint", required=True, type=Path, help="weights_v0_f32.pt")
+    ap.add_argument("--bin",        required=True, type=Path, help="minerva.nnue")
+    ap.add_argument("--checkpoint", required=True, type=Path, help="best.pt")
     ap.add_argument("--engine",     required=True, type=Path, help="Path to ./build/explain")
     ap.add_argument("--positions",  type=Path, default=None,
                     help="Optional file with one FEN per line (supplements built-in set)")

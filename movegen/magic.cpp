@@ -7,6 +7,9 @@
 #ifdef __x86_64__
 #include <cpuid.h>
 #include <immintrin.h>
+// Lets PEXT compile in builds without -mbmi2; only reached after the CPU check.
+__attribute__((target("bmi2")))
+static inline uint64_t pext64(uint64_t v, uint64_t m) { return _pext_u64(v, m); }
 #endif
 
 // Internal types
@@ -185,7 +188,7 @@ Bitboard bishop_attacks(Square sq, Bitboard occupancy) {
 #ifdef __x86_64__
     if (Magics::has_pext) {
         const MagicEntry& e = bishop_magics[sq];
-        unsigned idx = _pext_u64(occupancy, e.mask);
+        unsigned idx = pext64(occupancy, e.mask);
         return bishop_pext_table[sq][idx];
     }
 #endif
@@ -197,7 +200,7 @@ Bitboard rook_attacks(Square sq, Bitboard occupancy) {
 #ifdef __x86_64__
     if (Magics::has_pext) {
         const MagicEntry& e = rook_magics[sq];
-        unsigned idx = _pext_u64(occupancy, e.mask);
+        unsigned idx = pext64(occupancy, e.mask);
         return rook_pext_table[sq][idx];
     }
 #endif
@@ -234,7 +237,7 @@ void init() {
             Bitboard occ = 0;
             do {
 #ifdef __x86_64__
-                unsigned idx = _pext_u64(occ, rook_mask);
+                unsigned idx = pext64(occ, rook_mask);
                 rook_pext_table[sq][idx] = slow_rook(sq, occ);
 #endif
                 occ = (occ - 1) & rook_mask;
@@ -244,7 +247,7 @@ void init() {
             occ = 0;
             do {
 #ifdef __x86_64__
-                unsigned idx = _pext_u64(occ, bishop_mask);
+                unsigned idx = pext64(occ, bishop_mask);
                 bishop_pext_table[sq][idx] = slow_bishop(sq, occ);
 #endif
                 occ = (occ - 1) & bishop_mask;

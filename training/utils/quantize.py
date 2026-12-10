@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-training/quantize.py — Phase 6d: Quantization & Export
+training/utils/quantize.py — quantization and export
 
-Converts a float32 HalfKPNet checkpoint (weights_v0_f32.pt) into the MNUE
+Converts a float32 HalfKPNet checkpoint (best.pt) into the MNUE
 binary format that C++ nnue_load() reads.
 
 Quantization scheme
@@ -10,35 +10,32 @@ Quantization scheme
 The float model clamps activations to [0, 1]; the C++ uses [0, 127].
 All integer arrays are derived from the float weights using fixed scales:
 
-  QFT = 127        float accumulator [0,1] -> int16 [0,127]
-  QL2 = 64         L2 weight scale  (consistent with NNUE_L2_SHIFT = 6)
-  QL3 = SCALE/QFT  L3 weight scale  (400/127, makes /SCALE give centipawns)
+  QFT    = 127     activation scale: float [0,1] -> int [0,127]
+  QFT_FT = 508     accumulator storage scale (QFT << NNUE_FT_SHIFT)
+  QL2    = 64      L2 weight scale  (consistent with NNUE_L2_SHIFT = 6)
+  QL3    = SCALE^2/QFT  L3 weight scale (the model's L3 works in units of SCALE)
 
-  ft_weights  int16  [FT_IN, L1] = round(float_weight * QFT)
-  ft_biases   int16  [L1]        = round(float_bias   * QFT)
+  ft_weights  int16  [FT_IN, L1] = round(float_weight * QFT_FT)
+  ft_biases   int16  [L1]        = round(float_bias   * QFT_FT)
   l2_weights  int8   [2*L1, L2]  = round(float_l2.T  * QL2)
   l2_biases   int32  [L2]        = round(float_bias   * QFT * QL2)
-  l3_weights  int8   [L2]        = round(float_weight * QL3)
-  l3_bias     int32  scalar      = round(float_bias   * SCALE)
+  l3_weights  int16  [L2]        = round(float_weight * QL3)
+  l3_bias     int32  scalar      = round(float_bias   * SCALE^2)
 
 Derivation sketch:
-  acc_int16   = QFT * acc_float   =>  l1_int8 in [0,127]
-  L2 dot + bias >> 6 in [0,127]   =>  QL2 = 64, l2_bias scaled by QFT*QL2
-  L3 dot / SCALE = out_cp         =>  QL3 = SCALE/QFT, l3_bias scaled by SCALE
+  acc_int16   = QFT_FT * acc_float; shifted by NNUE_FT_SHIFT -> l1 in [0,127]
+  (L2 dot + bias) >> 6 in [0,127]   =>  QL2 = 64, l2_bias scaled by QFT*QL2
+  L3 dot / SCALE = out_cp = SCALE * float_out  =>  QL3 = SCALE^2/QFT, bias by SCALE^2
 
 Perspective convention
 ----------------------
-The training model always uses [white | black] input order and outputs a
-White-perspective centipawn score.  The C++ nnue_forward must match this:
-  - always build L1 as [white_acc | black_acc]
-  - return (stm == WHITE) ? raw : -raw   to give stm-perspective output
-
-This script prints a reminder if nnue.cpp has not been patched.
+Inputs are [side to move | other], with Black's board mirrored, and the output
+is the score for the side to move.  C++ nnue_forward does the same.
 
 Usage
 -----
-    python quantize.py --checkpoint runs/v0/weights_v0_f32.pt \\
-                       --output weights_v0.bin
+    python quantize.py --checkpoint runs/main/best.pt \\
+                       --output minerva.nnue
 """
 from __future__ import annotations
 
@@ -55,21 +52,23 @@ from model import HalfKPNet, NNUE_FT_IN, NNUE_L1, NNUE_L2, NNUE_SCALE
 
 # Binary format constants — must match nnue.cpp
 NNUE_MAGIC    = 0x4D4E5545   # "MNUE"
-NNUE_VERSION  = 1
+NNUE_FT_SHIFT = 2
 NNUE_L2_SHIFT = 6
+NNUE_FEATURES = 2
 
 # Quantization scale factors (see derivation in module docstring)
-QFT = 127
+QFT = 127            # activation scale seen by layer 2
+QFT_FT = QFT << NNUE_FT_SHIFT   # feature-transformer storage scale
 QL2 = 64
-QL3 = float(NNUE_SCALE) / float(QFT)   # 400 / 127 ≈ 3.1496
+QL3 = float(NNUE_SCALE) ** 2 / float(QFT)   # 400^2 / 127 ≈ 1260
 
 EXPECTED_FILE_SIZE = (
-    16                           # header
+    12                           # header: magic + arch hash
     + NNUE_FT_IN * NNUE_L1 * 2  # ft_weights    int16
     + NNUE_L1 * 2                # ft_biases     int16
     + 2 * NNUE_L1 * NNUE_L2     # l2_weights    int8
     + NNUE_L2 * 4                # l2_biases     int32
-    + NNUE_L2                    # l3_weights    int8
+    + NNUE_L2 * 2                # l3_weights    int16
     + 4                          # l3_bias       int32
 )
 
@@ -79,7 +78,7 @@ def _arch_hash() -> int:
     MASK      = (1 << 64) - 1
     FNV_PRIME = 1099511628211
     h         = 14695981039346656037   # FNV offset basis
-    for v in [NNUE_FT_IN, NNUE_L1, NNUE_L2, NNUE_L2_SHIFT, int(NNUE_SCALE)]:
+    for v in [NNUE_FT_IN, NNUE_L1, NNUE_L2, NNUE_L2_SHIFT, NNUE_FT_SHIFT, int(NNUE_SCALE), NNUE_FEATURES]:
         for i in range(8):
             h = ((h ^ ((v >> (i * 8)) & 0xFF)) * FNV_PRIME) & MASK
     return h
@@ -135,12 +134,13 @@ def export(checkpoint: Path, output: Path) -> None:
     # Quantize
     #   Note: PyTorch Linear stores weights as [out, in]; C++ expects [in, out].
     #   l2_w.T transposes [L2, 2*L1] -> [2*L1, L2].
-    ft_weights_q = _q16(ft_w,    QFT)
-    ft_biases_q  = _q16(ft_b,    QFT)
+    ft_weights_q = _q16(ft_w,    QFT_FT)
+    ft_biases_q  = _q16(ft_b,    QFT_FT)
     l2_weights_q, n_l2_clip = _q8(l2_w.T, QL2)
     l2_biases_q  = _q32(l2_b, float(QFT) * float(QL2))
-    l3_weights_q, n_l3_clip = _q8(l3_w,   QL3)
-    l3_bias_q    = int(round(l3_b * NNUE_SCALE))
+    n_l3_clip    = int(np.sum(np.abs(np.round(l3_w * QL3)) > 32767))
+    l3_weights_q = _q16(l3_w, QL3)
+    l3_bias_q    = int(round(l3_b * NNUE_SCALE ** 2))
 
     print("\nQuantization results:")
     print(f"  ft_weights_int16  range [{ft_weights_q.min()}, {ft_weights_q.max()}]")
@@ -148,7 +148,7 @@ def export(checkpoint: Path, output: Path) -> None:
     print(f"  l2_weights_int8   range [{l2_weights_q.min()}, {l2_weights_q.max()}]"
           + (f"  ({n_l2_clip} clipped)" if n_l2_clip else ""))
     print(f"  l2_biases_int32   range [{l2_biases_q.min()}, {l2_biases_q.max()}]")
-    print(f"  l3_weights_int8   range [{l3_weights_q.min()}, {l3_weights_q.max()}]"
+    print(f"  l3_weights_int16  range [{l3_weights_q.min()}, {l3_weights_q.max()}]"
           + (f"  ({n_l3_clip} clipped)" if n_l3_clip else ""))
     print(f"  l3_bias_int32     {l3_bias_q}")
 
@@ -169,13 +169,13 @@ def export(checkpoint: Path, output: Path) -> None:
 
     output.parent.mkdir(parents=True, exist_ok=True)
     with open(output, "wb") as f:
-        f.write(struct.pack("<IIQ", NNUE_MAGIC, NNUE_VERSION, arch))
+        f.write(struct.pack("<IQ", NNUE_MAGIC, arch))
         # All arrays written in C-contiguous, little-endian row-major order
         f.write(ft_weights_q.astype("<i2").tobytes())   # int16 LE
         f.write(ft_biases_q.astype("<i2").tobytes())    # int16 LE
         f.write(l2_weights_q.astype("i1").tobytes())    # int8  (byte order irrelevant)
         f.write(l2_biases_q.astype("<i4").tobytes())    # int32 LE
-        f.write(l3_weights_q.astype("i1").tobytes())    # int8
+        f.write(l3_weights_q.astype("<i2").tobytes())   # int16 LE
         f.write(struct.pack("<i", l3_bias_q))           # int32 LE scalar
 
     actual_size = output.stat().st_size
@@ -183,22 +183,13 @@ def export(checkpoint: Path, output: Path) -> None:
         sys.exit(f"ERROR: file size {actual_size} != expected {EXPECTED_FILE_SIZE}")
     print(f"OK — {actual_size / 1e6:.1f} MB written, size verified.")
 
-    print("""
-Perspective reminder:
-  The model was trained with [white | black] input order (White-perspective output).
-  Ensure nnue.cpp nnue_forward() uses [white | black] order and negates for Black:
-      const int16_t* first  = acc.white;
-      const int16_t* second = acc.black;
-      return (stm == WHITE) ? score : -score;
-""")
-
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Quantize HalfKPNet float32 -> MNUE .bin")
     ap.add_argument("--checkpoint", required=True, type=Path,
-                    help="Path to weights_v0_f32.pt produced by train.py")
+                    help="Path to best.pt produced by train.py")
     ap.add_argument("--output", required=True, type=Path,
-                    help="Output path for weights_v0.bin")
+                    help="Output path for minerva.nnue")
     args = ap.parse_args()
 
     if not args.checkpoint.exists():

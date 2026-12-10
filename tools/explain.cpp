@@ -2,10 +2,9 @@
 //
 // Usage:  ./explain [--nnue <path>] [FEN tokens...]
 //   Omitting FEN uses the starting position.
-//   Omitting --nnue falls back to classical evaluation.
+//   Omitting --nnue uses the built-in network.
 //
-// Prints a full EvalBreakdown showing how each component contributes to the
-// final score.
+// Prints the network score and the facts about the position.
 
 #include "board/position.h"
 #include "eval/eval.h"
@@ -24,9 +23,8 @@ static void print_row(const char* label, int score) {
 static void explain(const Position& pos) {
     EvalBreakdown bd = Eval::evaluate(pos);
 
-    std::puts("Evaluation breakdown (side-to-move perspective)");
+    std::puts("Facts about the position (side-to-move perspective)");
     print_row("Material",       bd.material);
-    print_row("PST",            bd.pst);
     print_row("Pawn structure", bd.pawn_struct);
     print_row("Mobility",       bd.mobility);
     print_row("King safety",    bd.king_safety);
@@ -34,18 +32,9 @@ static void explain(const Position& pos) {
     print_row("Rook files",     bd.rook_files);
     print_row("Outposts",       bd.outposts);
 
-    const int classical = bd.material + bd.pst + bd.pawn_struct + bd.mobility
-                        + bd.king_safety + bd.bishop_pair + bd.rook_files + bd.outposts;
-    print_row("Classical total", classical);
-
-    if (nnue_loaded()) {
-        print_row("NNUE",          bd.nnue);
-        print_row("TOTAL (NNUE)",  bd.total);
-    } else {
-        print_row("TOTAL",         bd.total);
-        std::puts("  [NNUE not active — pass --nnue <weights.bin> to enable]");
-    }
-    std::puts("");
+    std::puts("\nScore");
+    print_row("NNUE",           bd.network);
+    std::printf("\n%s\n", nnue_heatmap(pos).c_str());
 }
 
 int main(int argc, char* argv[]) {
@@ -55,8 +44,7 @@ int main(int argc, char* argv[]) {
     std::string fen_str;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--nnue") == 0 && i + 1 < argc) {
-            if (!nnue_load(argv[++i]))
-                std::fprintf(stderr, "warning: NNUE load failed\n");
+            if (!nnue_load(argv[++i])) return 1;
         } else {
             if (!fen_str.empty()) fen_str += ' ';
             fen_str += argv[i];
@@ -73,6 +61,5 @@ int main(int argc, char* argv[]) {
     std::printf("FEN: %s\n\n", pos.to_fen().c_str());
     explain(pos);
 
-    nnue_free();
     return 0;
 }

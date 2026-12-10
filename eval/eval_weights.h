@@ -1,16 +1,14 @@
 #pragma once
 
-struct EvalWeights {
-    int material_scale    = 100;   // percentage multiplier
-    int pst_scale         = 100;
-    int pawn_struct_scale = 100;
-    int mobility_scale    = 100;
-    int king_safety_scale = 100;
-    int bishop_pair_bonus = 30;
-    int rook_open_bonus   = 20;
-    int rook_semi_bonus   = 10;
-    int outpost_bonus     = 20;
-    int outpost_def_bonus = 10;
+// How strongly a personality leans on each positional term, in percent of that
+// term added to the network's score.  Negative values play the term down.
+// All zero (Default) leaves the network's score untouched.
+struct StyleWeights {
+    int material    = 0;
+    int pawn_struct = 0;
+    int mobility    = 0;
+    int king_safety = 0;
+    int outposts    = 0;
 };
 
-extern EvalWeights g_eval_weights;
+extern StyleWeights g_style;

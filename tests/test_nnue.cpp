@@ -5,6 +5,7 @@
 #include "core/zobrist.h"
 #include "nnue/features.h"
 #include "nnue/nnue.h"
+#include "search/personality.h"
 
 struct NNUEFixture {
     NNUEFixture() {
@@ -41,11 +42,10 @@ TEST_CASE_METHOD(NNUEFixture, "halfkp_index: range [0, HALFKP_FEATURES)", "[nnue
     }
 }
 
-TEST_CASE_METHOD(NNUEFixture, "halfkp_index: perspective changes index", "[nnue][features]") {
-    // Same piece at same square but different perspective → different index
-    int wi = halfkp_index(WHITE, E1, E4, PAWN, WHITE);
-    int bi = halfkp_index(BLACK, E8, E4, PAWN, WHITE);
-    CHECK(wi != bi);
+TEST_CASE_METHOD(NNUEFixture, "halfkp_index: Black sees the board mirrored", "[nnue][features]") {
+    // A White pawn on e4 seen by White equals a Black pawn on e5 seen by Black
+    CHECK(halfkp_index(WHITE, E1, E4, PAWN, WHITE) == halfkp_index(BLACK, E8, E5, PAWN, BLACK));
+    CHECK(halfkp_index(WHITE, G1, D5, KNIGHT, BLACK) == halfkp_index(BLACK, G8, D4, KNIGHT, WHITE));
 }
 
 TEST_CASE_METHOD(NNUEFixture, "halfkp_index: deterministic", "[nnue][features]") {
@@ -61,50 +61,51 @@ TEST_CASE_METHOD(NNUEFixture, "halfkp_index: own vs opponent piece differ", "[nn
     CHECK(own != opp);
 }
 
-// ── NNUE global state ────────────────────────────────────────────────────────
+// ── Network and evaluation ───────────────────────────────────────────────────
 
-TEST_CASE_METHOD(NNUEFixture, "nnue_loaded: false before any load", "[nnue]") {
-    nnue_free();  // ensure clean state
-    REQUIRE_FALSE(nnue_loaded());
+static int network_score(const char* fen) {
+    StateInfo si;
+    Position pos;
+    pos.set(fen, si);
+    return nnue_evaluate_scratch(pos);
 }
 
-TEST_CASE_METHOD(NNUEFixture, "nnue_load: returns false for non-existent file", "[nnue]") {
+static const char* START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+
+TEST_CASE_METHOD(NNUEFixture, "built-in network values material", "[nnue]") {
+    nnue_use_builtin();
+    const int start = network_score(START);
+    CHECK(std::abs(start) < 100);
+    CHECK(network_score("rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1") > 600);
+    CHECK(network_score("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNB1KBNR w KQkq - 0 1") < -600);
+    CHECK(network_score("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/R1BQKBNR w KQkq - 0 1") < -200);
+}
+
+TEST_CASE_METHOD(NNUEFixture, "nnue_load: a failed load keeps the current network", "[nnue]") {
+    const int before = network_score(START);
     REQUIRE_FALSE(nnue_load("/tmp/nonexistent_nnue_weights_xyz.bin"));
-    REQUIRE_FALSE(nnue_loaded());
+    REQUIRE(network_score(START) == before);
 }
 
-TEST_CASE_METHOD(NNUEFixture, "nnue_free: safe to call when nothing loaded", "[nnue]") {
-    nnue_free();
-    REQUIRE_NOTHROW(nnue_free());
-}
-
-// ── Eval fallback ────────────────────────────────────────────────────────────
-
-TEST_CASE_METHOD(NNUEFixture, "eval uses classical when NNUE not loaded", "[nnue][eval]") {
-    nnue_free();
-
-    Position pos;
+TEST_CASE_METHOD(NNUEFixture, "Default scores exactly the network; personalities add style", "[nnue][eval]") {
     StateInfo si;
-    pos.set_startpos(si);
-
-    // Classical eval of startpos should be near 0 (symmetric)
-    EvalBreakdown bd = Eval::evaluate(pos);
-    REQUIRE(bd.nnue  == 0);
-    REQUIRE(bd.total == 0);  // startpos is symmetric → classical total = 0
-}
-
-TEST_CASE_METHOD(NNUEFixture, "eval: nnue field is 0 without weights", "[nnue][eval]") {
-    nnue_free();
-
     Position pos;
-    StateInfo si;
-    // Skew the position: remove a black pawn at e7 concept
-    // Use a well-known skewed FEN instead
-    pos.set("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1", si);
+    // White has a passed, isolated pawn and open files next to the Black king
+    pos.set("6k1/8/8/3P4/8/8/5PPP/6K1 w - - 0 1", si);
 
+    Personality::reset_to_defaults();
     EvalBreakdown bd = Eval::evaluate(pos);
-    REQUIRE(bd.nnue == 0);   // weights not loaded → NNUE field stays 0
-    CHECK(bd.total != 0);    // classical eval should be non-zero for this position
+    CHECK(bd.style == 0);
+    CHECK(bd.total == bd.network);
+    CHECK(Eval::evaluate_fast(pos) == bd.network);
+
+    for (const char* name : {"aggressive", "positional", "defensive"}) {
+        REQUIRE(Personality::load_profile_by_name(name));
+        bd = Eval::evaluate(pos);
+        CHECK(bd.style != 0);
+        CHECK(Eval::evaluate_fast(pos) == bd.total);
+    }
+    Personality::reset_to_defaults();
 }
 
 // ── for_each_halfkp_feature coverage ────────────────────────────────────────

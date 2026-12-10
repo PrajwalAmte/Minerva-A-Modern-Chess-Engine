@@ -24,7 +24,6 @@ bool load_profile_by_name(const std::string& name);
 std::string get_current_profile_name();
 
 // Parse and apply TOML profile (simplified parser - just key=value pairs)
-bool parse_and_apply_toml(const std::string& toml_content);
 
 // Apply specific profile presets (hardcoded)
 void apply_aggressive();

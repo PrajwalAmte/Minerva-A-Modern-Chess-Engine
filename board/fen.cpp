@@ -34,6 +34,8 @@ void Position::set(const std::string& fen, StateInfo& si) {
     si.castling_rights= NO_CASTLING;
     si.halfmove_clock = 0;
     si.captured       = NO_PIECE;
+    si.dirty_n        = 0;
+    si.acc_computed[0] = si.acc_computed[1] = false;
     si.hash           = 0;
 
     std::istringstream ss(fen);

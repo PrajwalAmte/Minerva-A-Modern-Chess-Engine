@@ -4,37 +4,19 @@
 #include <cstdint>
 #include <string>
 
-// Network architecture constants.
-// These MUST match the values used during training (they are embedded in the
-// arch_hash field of the weight file so a mismatch is detected on load).
-static constexpr int NNUE_FT_IN   = 40960;  // HalfKP features per perspective
-static constexpr int NNUE_L1      = 512;    // Feature-transformer output neurons
-static constexpr int NNUE_L2      = 32;     // First hidden layer width
-static constexpr int NNUE_L2_SHIFT = 6;    // Right-shift applied after L2 accumulation
-static constexpr int NNUE_SCALE   = 400;    // Divide L3 output by this → centipawns
+#include "nnue/nnue_arch.h"
 
-// L1 accumulator for both perspectives.
-// Phase 5: populated by nnue_refresh (from scratch) on every evaluation call.
-// Phase 7: updated incrementally via make/undo delta application.
-struct NNUEAccumulator {
-    int16_t white[NNUE_L1];  // white-king perspective activations
-    int16_t black[NNUE_L1];  // black-king perspective activations
-};
-
-// Load a weight file in Minerva's binary NNUE format.
-// Returns true on success. Fails loudly if magic, version, or arch_hash
-// does not match the compiled-in architecture constants.
+// A network is built into the binary and active from startup, so evaluation
+// always works.  nnue_load replaces it with another file in Minerva's format;
+// on failure (bad magic, arch_hash or size) the current network stays.
 bool nnue_load(const std::string& path);
 
-// Release loaded weights and disable NNUE.
-void nnue_free();
-
-// Returns true when a valid weight file has been loaded.
-bool nnue_loaded();
+// Return to the built-in network.
+void nnue_use_builtin();
 
 // Build the L1 accumulator from scratch for the current position.
-// This is an O(pieces × L1) operation — used for lazy Phase 5 evaluation
-// and for "refresh" when the king moves in the incremental Phase 7 path.
+// This is an O(pieces × L1) operation; the search itself uses the incremental
+// path and refreshes only when a king moves.
 void nnue_refresh(const Position& pos, NNUEAccumulator& acc);
 
 // Forward pass: L1 → (ClippedReLU) → L2 → (ClippedReLU) → L3.
@@ -42,6 +24,27 @@ void nnue_refresh(const Position& pos, NNUEAccumulator& acc);
 // 'acc' must have been populated by nnue_refresh.
 int nnue_forward(const NNUEAccumulator& acc, Color stm);
 
-// Convenience: refresh + forward in one call.
-// Used by Eval::evaluate when no incremental accumulator is available.
+// Evaluate using the incremental accumulator chain stored in the position's
+// StateInfo: walks back to the nearest computed accumulator and applies the
+// recorded piece deltas, or refreshes a perspective from scratch when its own
+// king moved.  Only StateInfo entries owned by the calling thread are written
+// (the root state must have been prepared with nnue_prepare_root first).
 int nnue_evaluate(const Position& pos);
+
+// Make the position's current StateInfo hold a valid accumulator.  Call once
+// on the root position before handing copies to search threads.
+void nnue_prepare_root(const Position& pos);
+
+// From-scratch evaluation that ignores the incremental state (for testing).
+int nnue_evaluate_scratch(const Position& pos);
+
+// Per-piece contribution map ("what does the network think each piece is worth
+// here?").  out[sq] = score(position) - score(position without that piece), in
+// centipawns from the side-to-move's perspective, for every non-king piece;
+// INT32_MIN marks empty squares and kings.  Computed by subtracting the piece's
+// feature from both accumulators (the first layer is linear), so each entry
+// costs one forward pass.
+void nnue_piece_values(const Position& pos, int32_t out[64]);
+
+// Board-shaped text rendering of nnue_piece_values (one rank per line).
+std::string nnue_heatmap(const Position& pos);

@@ -91,6 +91,8 @@ void Position::make_move(Move m, StateInfo& new_si) {
     new_si.halfmove_clock  = si_->halfmove_clock + 1;
     new_si.ep_square       = SQ_NONE;
     new_si.captured        = NO_PIECE;
+    new_si.dirty_n         = 0;
+    new_si.acc_computed[0] = new_si.acc_computed[1] = false;
     si_ = &new_si;
 
     const Color us   = stm_;
@@ -112,11 +114,17 @@ void Position::make_move(Move m, StateInfo& new_si) {
         Square cap_sq = static_cast<Square>(to + (us == WHITE ? -8 : 8));
         new_si.captured = board_[cap_sq];
         si_->hash ^= Zobrist::piece[new_si.captured][cap_sq];
+        new_si.dirty_piece[new_si.dirty_n] = new_si.captured;
+        new_si.dirty_from[new_si.dirty_n]  = cap_sq;
+        new_si.dirty_to[new_si.dirty_n++]  = SQ_NONE;
         remove_piece(cap_sq);
         new_si.halfmove_clock = 0;
     } else if (m.is_capture()) {
         new_si.captured = board_[to];
         si_->hash ^= Zobrist::piece[new_si.captured][to];
+        new_si.dirty_piece[new_si.dirty_n] = new_si.captured;
+        new_si.dirty_from[new_si.dirty_n]  = to;
+        new_si.dirty_to[new_si.dirty_n++]  = SQ_NONE;
         remove_piece(to);
         new_si.halfmove_clock = 0;
     }
@@ -125,6 +133,9 @@ void Position::make_move(Move m, StateInfo& new_si) {
     if (flags == FLAG_CASTLE_K || flags == FLAG_CASTLE_Q) {
         // Move king
         si_->hash ^= Zobrist::piece[moving][from];
+        new_si.dirty_piece[new_si.dirty_n] = moving;
+        new_si.dirty_from[new_si.dirty_n]  = from;
+        new_si.dirty_to[new_si.dirty_n++]  = to;
         move_piece(from, to);
         si_->hash ^= Zobrist::piece[moving][to];
 
@@ -138,6 +149,9 @@ void Position::make_move(Move m, StateInfo& new_si) {
             rook_to   = make_square(FILE_D, rank_of(from));
         }
         Piece rook = board_[rook_from];
+        new_si.dirty_piece[new_si.dirty_n] = rook;
+        new_si.dirty_from[new_si.dirty_n]  = rook_from;
+        new_si.dirty_to[new_si.dirty_n++]  = rook_to;
         si_->hash ^= Zobrist::piece[rook][rook_from];
         move_piece(rook_from, rook_to);
         si_->hash ^= Zobrist::piece[rook][rook_to];
@@ -145,12 +159,21 @@ void Position::make_move(Move m, StateInfo& new_si) {
         PieceType promo_pt = m.promotion_piece();
         Piece promo_piece  = make_piece(us, promo_pt);
         si_->hash ^= Zobrist::piece[moving][from];
+        new_si.dirty_piece[new_si.dirty_n] = moving;
+        new_si.dirty_from[new_si.dirty_n]  = from;
+        new_si.dirty_to[new_si.dirty_n++]  = SQ_NONE;
+        new_si.dirty_piece[new_si.dirty_n] = promo_piece;
+        new_si.dirty_from[new_si.dirty_n]  = SQ_NONE;
+        new_si.dirty_to[new_si.dirty_n++]  = to;
         remove_piece(from);
         put_piece(promo_piece, to);
         si_->hash ^= Zobrist::piece[promo_piece][to];
         new_si.halfmove_clock = 0;
     } else {
         si_->hash ^= Zobrist::piece[moving][from];
+        new_si.dirty_piece[new_si.dirty_n] = moving;
+        new_si.dirty_from[new_si.dirty_n]  = from;
+        new_si.dirty_to[new_si.dirty_n++]  = to;
         move_piece(from, to);
         si_->hash ^= Zobrist::piece[moving][to];
         if (pt == PAWN) new_si.halfmove_clock = 0;
@@ -227,6 +250,8 @@ void Position::make_null_move(StateInfo& new_si) {
     new_si.halfmove_clock  = si_->halfmove_clock;
     new_si.ep_square       = SQ_NONE;
     new_si.captured        = NO_PIECE;
+    new_si.dirty_n         = 0;
+    new_si.acc_computed[0] = new_si.acc_computed[1] = false;
 
     if (si_->ep_square != SQ_NONE)
         new_si.hash ^= Zobrist::en_passant[file_of(si_->ep_square)];

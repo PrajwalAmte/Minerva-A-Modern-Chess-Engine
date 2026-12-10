@@ -2,20 +2,24 @@
 
 #include "board/position.h"
 
-// Per-component evaluation breakdown.
-// Allows the search to cache static_eval and enables the explainability
-// layer (tools/explain.cpp) to print each term individually.
+#include <cstdlib>
+
+// The score comes from the neural network.  The named terms below are facts
+// about the position, used for explanations and for the personalities; they are
+// not how the network arrives at its number.
 struct EvalBreakdown {
-    int material    = 0;   // raw piece values
-    int pst         = 0;   // piece-square table bonuses
+    // Side-to-move balance of each term, in centipawns
+    int material    = 0;
     int pawn_struct = 0;   // passed/doubled/isolated pawns
-    int mobility    = 0;   // mobility bonus
+    int mobility    = 0;
     int king_safety = 0;   // open files near king
-    int bishop_pair = 0;   // bishop pair bonus
+    int bishop_pair = 0;
     int rook_files  = 0;   // rook on open/semi-open file
-    int outposts    = 0;   // knight outpost bonus
-    int nnue        = 0;   // NNUE forward-pass output (0 when weights not loaded)
-    int total       = 0;   // final score used by search: nnue if loaded, else classical sum
+    int outposts    = 0;   // knight outposts
+
+    int network     = 0;   // neural network output
+    int style       = 0;   // personality adjustment (0 for Default)
+    int total       = 0;   // network + style: the score the search uses
 };
 
 namespace Eval {
@@ -28,8 +32,11 @@ constexpr int DRAW      = 0;
 // Is this score a mate score?
 inline bool is_mate(int score) { return std::abs(score) >= MATE - 500; }
 
-// Evaluate the position from the side-to-move's perspective.
-// Returns a full breakdown; use .total for the scalar score.
+// Evaluate from the side-to-move's perspective, with every term filled in.
 EvalBreakdown evaluate(const Position& pos);
+
+// The score alone, for the search: computes the terms only if a personality
+// needs them.  Always equals evaluate(pos).total.
+int evaluate_fast(const Position& pos);
 
 } // namespace Eval

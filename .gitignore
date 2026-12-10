@@ -21,6 +21,7 @@ compile_commands.json
 # Python environment / cache
 
 .venv/
+.venv-*/
 venv/
 __pycache__/
 *.py[cod]
@@ -39,6 +40,9 @@ training/*.bin
 training/*.pgn
 training/*.log
 training/nohup.out
+*.nnue
+!nnue/minerva.nnue
+*.pgn
 
 
 # macOS / editor noise
@@ -46,10 +50,3 @@ training/nohup.out
 .DS_Store
 .vscode/
 .idea/
-
-
-# Local project notes / progress logs
-
-PROGRESS.md
-progress.md
-Minerva — A Modern Chess Engine with NNUE.md

@@ -13,16 +13,16 @@ Optimized training pipeline for Apple Silicon (M1/M2/M3) with:
 
 Usage:
     # Start fresh training on external SSD
-    python training/train.py --data "/Volumes/Extreme SSD/minerva-data/features_2200.bin" --run-dir "/Volumes/Extreme SSD/minerva-data/runs/v1"
+    python training/core/train.py --data features.bin --run-dir runs/main
     
     # Resume from checkpoint
-    python training/train.py --data "/Volumes/Extreme SSD/minerva-data/features_2200.bin" --run-dir "/Volumes/Extreme SSD/minerva-data/runs/v1" --resume "/Volumes/Extreme SSD/minerva-data/runs/v1/last.pt"
+    python training/core/train.py --data features.bin --run-dir runs/main --resume runs/main/last.pt
     
     # Background training with notifications (everything on external SSD)
-    nohup python training/train.py --data "/Volumes/Extreme SSD/minerva-data/features_2200.bin" --run-dir "/Volumes/Extreme SSD/minerva-data/runs/v1" --notify > "/Volumes/Extreme SSD/minerva-data/training.log" 2>&1 &
+    nohup python training/core/train.py --data features.bin --run-dir runs/main --notify > training.log 2>&1 &
     
     # Check previously trained model
-    python training/train.py --inspect "/Volumes/Extreme SSD/minerva-data/runs/old/best.pt"
+    python training/core/train.py --inspect runs/main/best.pt
 """
 
 import argparse
@@ -46,8 +46,13 @@ try:
 except (AttributeError, PermissionError):
     pass  # Not available on all systems
 
-from dataset import HalfKPDataset
-from model import HalfKPNet, NNUE_SCALE
+import queue
+import threading
+
+import numpy as np
+
+from dataset import HalfKPDataset, SENTINEL
+from model import HalfKPNet, NNUE_SCALE, SENTINEL
 
 
 # M1-specific optimizations
@@ -177,9 +182,83 @@ class ProgressTracker:
 
 
 # Loss functions (same as original)
+# Weight on the search score in the training target (the rest is the game
+# result).  Self-play results are reliable, but the search score carries far
+# more information per position, so it gets the larger share.
+SCORE_LAMBDA = 0.75
+
+
 def wdl_target(score_cp: torch.Tensor, result: torch.Tensor) -> torch.Tensor:
     """WDL-smoothed training target"""
-    return 0.5 * torch.sigmoid(score_cp / NNUE_SCALE) + 0.5 * result
+    return SCORE_LAMBDA * torch.sigmoid(score_cp / NNUE_SCALE) + (1.0 - SCORE_LAMBDA) * result
+
+
+# Export ranges (see utils/quantize.py): L2 weights are scaled by 64 into int8,
+# L3 weights by NNUE_SCALE^2/127 into int16.  Keeping the float weights inside
+# those ranges during training means quantization never clips them.
+QL2 = 64.0
+QL3 = float(NNUE_SCALE) ** 2 / 127.0
+
+
+@torch.no_grad()
+def clamp_for_quantization(model: HalfKPNet) -> None:
+    model.l2.weight.clamp_(-127.0 / QL2, 127.0 / QL2)
+    model.l3.weight.clamp_(-32767.0 / QL3, 32767.0 / QL3)
+
+
+class FastLoader:
+    """Batch loader over the memory-mapped feature file.
+
+    The stock Dataset/DataLoader path builds one small tensor per sample in
+    Python, which tops out far below the GPU's throughput.  This loader draws a
+    whole batch with one fancy-index read (indices sorted for page locality)
+    and prefetches on a background thread so the GPU never waits on data.
+    """
+
+    def __init__(self, data, indices: np.ndarray, batch_size: int, shuffle: bool,
+                 drop_last: bool, seed: int = 0, prefetch: int = 6):
+        self.data, self.indices = data, indices
+        self.batch_size, self.shuffle, self.drop_last = batch_size, shuffle, drop_last
+        self.prefetch = prefetch
+        self._epoch = 0
+        self._seed = seed
+
+    def __len__(self) -> int:
+        n = len(self.indices)
+        return n // self.batch_size if self.drop_last else (n + self.batch_size - 1) // self.batch_size
+
+    def _make(self, idx: np.ndarray) -> dict:
+        idx = np.sort(idx)
+        rec = self.data[idx]
+        return {
+            "us_features": torch.from_numpy(rec["us_features"].astype(np.int32)),
+            "them_features": torch.from_numpy(rec["them_features"].astype(np.int32)),
+            "score":  torch.from_numpy(np.ascontiguousarray(rec["score"])),
+            "result": torch.from_numpy(np.ascontiguousarray(rec["result"])),
+        }
+
+    def __iter__(self):
+        order = self.indices
+        if self.shuffle:
+            rng = np.random.default_rng(self._seed + self._epoch)
+            order = order[rng.permutation(len(order))]
+        self._epoch += 1
+        n_batches = len(self)
+        q: "queue.Queue" = queue.Queue(maxsize=self.prefetch)
+
+        def producer():
+            for b in range(n_batches):
+                q.put(self._make(order[b * self.batch_size:(b + 1) * self.batch_size]))
+            q.put(None)
+
+        t = threading.Thread(target=producer, daemon=True)
+        t.start()
+        while True:
+            item = q.get()
+            if item is None:
+                break
+            yield item
+        t.join()
 
 
 def wdl_loss(output: torch.Tensor, score_cp: torch.Tensor, result: torch.Tensor) -> torch.Tensor:
@@ -187,6 +266,29 @@ def wdl_loss(output: torch.Tensor, score_cp: torch.Tensor, result: torch.Tensor)
     predicted = torch.sigmoid(output / NNUE_SCALE)
     target = wdl_target(score_cp, result)
     return nn.functional.mse_loss(predicted, target)
+
+
+def mirror_files(idx: torch.Tensor) -> torch.Tensor:
+    """Flip every feature left-to-right (file a <-> h) for the king and the piece.
+
+    index = king_square * 640 + piece_kind * 64 + piece_square, and mirroring a
+    square is file -> 7 - file.  Padding (SENTINEL) is left alone.  Exactly the
+    same position seen in a mirror, which a chess evaluation should not tell
+    apart (apart from castling rights, which the data does not record).
+    """
+    i = idx.long()
+    king, rest = i // 640, i % 640
+    kind, sq = rest // 64, rest % 64
+    flip = lambda x: (x // 8) * 8 + (7 - x % 8)
+    out = flip(king) * 640 + kind * 64 + flip(sq)
+    return torch.where(idx == SENTINEL, idx.long(), out).to(idx.dtype)
+
+
+def augment_mirror(us_idx: torch.Tensor, them_idx: torch.Tensor):
+    """Mirror a random half of the batch."""
+    pick = (torch.rand(us_idx.shape[0], device=us_idx.device) < 0.5).unsqueeze(1)
+    return (torch.where(pick, mirror_files(us_idx), us_idx),
+            torch.where(pick, mirror_files(them_idx), them_idx))
 
 
 # Training functions with M1 optimizations
@@ -199,6 +301,9 @@ def train_epoch_m1(
     grad_clip: float,
     progress: ProgressTracker,
     epoch: int,
+    mirror: bool = False,
+    val_every: int = 0,
+    val_loader: Optional[DataLoader] = None,
 ) -> float:
     """Training epoch optimized for M1"""
     model.train()
@@ -207,14 +312,17 @@ def train_epoch_m1(
     
     for batch_idx, batch in enumerate(loader):
         # Move to device
-        white_idx = batch["white_features"].to(device, non_blocking=True)
-        black_idx = batch["black_features"].to(device, non_blocking=True)
+        us_idx = batch["us_features"].to(device, non_blocking=True)
+        them_idx = batch["them_features"].to(device, non_blocking=True)
         score = batch["score"].to(device, non_blocking=True)
         result = batch["result"].to(device, non_blocking=True)
         
+        if mirror:
+            us_idx, them_idx = augment_mirror(us_idx, them_idx)
+
         # Forward pass
         optimizer.zero_grad(set_to_none=True)
-        output = model(white_idx, black_idx)
+        output = model(us_idx, them_idx)
         loss = wdl_loss(output, score, result)
         
         # Backward pass
@@ -222,6 +330,7 @@ def train_epoch_m1(
         nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
         optimizer.step()
         scheduler.step()
+        clamp_for_quantization(model)
         
         # Track progress
         total_loss += loss.item()
@@ -233,6 +342,11 @@ def train_epoch_m1(
         # MPS memory management (force synchronization periodically)
         if device.type == 'mps' and batch_idx % 100 == 0:
             torch.mps.synchronize()
+
+        if val_every and val_loader is not None and (batch_idx + 1) % val_every == 0:
+            v = eval_epoch_m1(model, val_loader, device, progress)
+            progress.log(f"  Val @ batch {batch_idx + 1}: {v:.6f} (lr {optimizer.param_groups[0]['lr']:.2e})")
+            model.train()
     
     return total_loss / max(n_batches, 1)
 
@@ -252,12 +366,12 @@ def eval_epoch_m1(
     progress.log("  Running validation...")
     
     for batch in loader:
-        white_idx = batch["white_features"].to(device, non_blocking=True)
-        black_idx = batch["black_features"].to(device, non_blocking=True)
+        us_idx = batch["us_features"].to(device, non_blocking=True)
+        them_idx = batch["them_features"].to(device, non_blocking=True)
         score = batch["score"].to(device, non_blocking=True)
         result = batch["result"].to(device, non_blocking=True)
         
-        output = model(white_idx, black_idx)
+        output = model(us_idx, them_idx)
         loss = wdl_loss(output, score, result)
         
         total_loss += loss.item()
@@ -309,7 +423,7 @@ def load_checkpoint_m1(
         raise FileNotFoundError(f"Checkpoint not found: {path}")
     
     print(f"Loading checkpoint from {path}...", file=sys.stderr)
-    ckpt = torch.load(path, map_location='cpu')
+    ckpt = torch.load(path, map_location='cpu', weights_only=False)
     
     # Load model state
     model.load_state_dict(ckpt["model"])
@@ -337,7 +451,7 @@ def inspect_checkpoint(path: Path) -> None:
     
     print(f"\n=== Inspecting Checkpoint: {path} ===\n")
     
-    ckpt = torch.load(path, map_location='cpu')
+    ckpt = torch.load(path, map_location='cpu', weights_only=False)
     
     print(f"Epoch: {ckpt.get('epoch', 'N/A')}")
     print(f"Validation Loss: {ckpt.get('val_loss', 'N/A')}")
@@ -375,7 +489,7 @@ def main() -> None:
     )
     
     # Data and output
-    parser.add_argument("--data", help="Feature .bin file from features.py")
+    parser.add_argument("--data", help="Feature .bin file from datagen")
     parser.add_argument("--run-dir", help="Directory for checkpoints and logs")
     
     # Training hyperparameters
@@ -385,7 +499,15 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=1e-3, help="Learning rate (default: 1e-3)")
     parser.add_argument("--weight-decay", type=float, default=1e-4, help="Weight decay (default: 1e-4)")
     parser.add_argument("--grad-clip", type=float, default=1.0, help="Gradient clipping (default: 1.0)")
-    parser.add_argument("--val-split", type=float, default=0.05, help="Validation split (default: 0.05)")
+    parser.add_argument("--val-split", type=float, default=0.01, help="Validation split (default: 0.01)")
+    parser.add_argument("--score-lambda", type=float, default=0.75,
+                       help="Weight of the search score vs game result in the target (default: 0.75)")
+    parser.add_argument("--mirror", action="store_true",
+                        help="Augment: flip a random half of each batch left-to-right")
+    parser.add_argument("--max-train", type=int, default=0,
+                        help="Use only the first N training positions (quick experiments)")
+    parser.add_argument("--val-every", type=int, default=0,
+                        help="Also validate every N batches (0 = once per epoch)")
     parser.add_argument("--patience", type=int, default=3, help="Early stopping patience (default: 3)")
     parser.add_argument("--workers", type=int, default=M1Config.DEFAULT_WORKERS,
                        help=f"DataLoader workers (default: {M1Config.DEFAULT_WORKERS} for M1)")
@@ -448,33 +570,24 @@ def main() -> None:
     n_val = max(1, int(n_total * args.val_split))
     n_train = n_total - n_val
     
-    train_ds, val_ds = random_split(
-        full_ds, [n_train, n_val],
-        generator=torch.Generator().manual_seed(42),
-    )
-    
+    global SCORE_LAMBDA
+    SCORE_LAMBDA = args.score_lambda
+    progress.log(f"Target = {SCORE_LAMBDA:.2f} * sigmoid(score/{NNUE_SCALE:.0f}) + {1-SCORE_LAMBDA:.2f} * result")
+
+    # Positions of one game sit next to each other, so validate on the tail of
+    # the file: a random split would share games with the training set.
+    train_idx, val_idx = np.arange(n_train), np.arange(n_train, n_total)
+    if args.max_train:
+        train_idx = train_idx[:args.max_train]
+        progress.log(f"Using only the first {len(train_idx):,} training positions")
+
     progress.log(f"Dataset: {n_total:,} positions | Train: {n_train:,} | Val: {n_val:,}")
-    
-    # DataLoaders
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=args.batch_size,
-        shuffle=True,
-        num_workers=args.workers,
-        pin_memory=(device.type not in ['mps', 'cpu']),
-        persistent_workers=(args.workers > 0),
-        drop_last=True,
-    )
-    
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=M1Config.DEFAULT_VAL_BATCH_SIZE,
-        shuffle=False,
-        num_workers=args.workers,
-        pin_memory=(device.type not in ['mps', 'cpu']),
-        persistent_workers=(args.workers > 0),
-    )
-    
+
+    train_loader = FastLoader(full_ds._data, train_idx, args.batch_size,
+                              shuffle=True, drop_last=True, seed=1234)
+    val_loader = FastLoader(full_ds._data, val_idx, M1Config.DEFAULT_VAL_BATCH_SIZE,
+                            shuffle=False, drop_last=False)
+
     progress.log(f"Batches per epoch: {len(train_loader)} train, {len(val_loader)} val")
     
     # Model
@@ -513,10 +626,11 @@ def main() -> None:
             progress.log(f"Auto-resuming from {auto_path}")
     
     if resume_path:
-        start_epoch, best_val, loaded_meta = load_checkpoint_m1(
+        start_epoch, last_val, loaded_meta = load_checkpoint_m1(
             resume_path, model, optimizer, scheduler
         )
         metadata.update(loaded_meta)
+        best_val = metadata.get("best_val", last_val)
     
     # Metrics CSV
     csv_path = run_dir / "metrics.csv"
@@ -542,7 +656,8 @@ def main() -> None:
     notifier.training_started(str(run_dir))
     
     # Training loop
-    no_improve = 0
+    no_improve = metadata.get("no_improve", 0)
+    train_loader._epoch = start_epoch
     
     try:
         for epoch in range(start_epoch, args.epochs):
@@ -554,7 +669,8 @@ def main() -> None:
             # Train
             train_loss = train_epoch_m1(
                 model, train_loader, optimizer, scheduler,
-                device, args.grad_clip, progress, epoch + 1
+                device, args.grad_clip, progress, epoch + 1,
+                mirror=args.mirror, val_every=args.val_every, val_loader=val_loader
             )
             
             # Validate
@@ -581,26 +697,34 @@ def main() -> None:
             notifier.epoch_complete(epoch + 1, train_loss, val_loss)
             
             # Save checkpoints
+            improved = val_loss < best_val
+            if improved:
+                best_val, no_improve = val_loss, 0
+            else:
+                no_improve += 1
+            metadata.update(best_val=best_val, no_improve=no_improve)
+
             if (epoch + 1) % args.save_freq == 0:
                 last_path = run_dir / "last.pt"
                 save_checkpoint_m1(last_path, model, optimizer, scheduler,
                                  epoch, val_loss, metadata)
                 progress.log(f"  Saved checkpoint: {last_path}")
-            
-            # Best model
-            if val_loss < best_val:
-                best_val = val_loss
-                no_improve = 0
+
+            # Best model, with the score range it can actually produce
+            with torch.no_grad():
+                w, b = model.l3.weight[0], model.l3.bias[0]
+                lo = (b + w.clamp(max=0).sum()).item() * NNUE_SCALE
+                hi = (b + w.clamp(min=0).sum()).item() * NNUE_SCALE
+            progress.log(f"  Output range: {lo:+.0f} to {hi:+.0f} cp")
+            if improved:
                 best_path = run_dir / "best.pt"
                 save_checkpoint_m1(best_path, model, optimizer, scheduler,
                                  epoch, val_loss, metadata)
                 progress.log(f"   New best model! Val loss: {val_loss:.6f}")
                 notifier.checkpoint_saved(str(best_path))
-            else:
-                no_improve += 1
-                if no_improve >= args.patience:
-                    progress.log(f"Early stopping: no improvement for {args.patience} epochs")
-                    break
+            elif no_improve >= args.patience:
+                progress.log(f"Early stopping: no improvement for {args.patience} epochs")
+                break
         
         # Training complete
         progress.log("\n=== Training Complete ===")

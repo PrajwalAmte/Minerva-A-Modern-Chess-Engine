@@ -1,38 +1,25 @@
 #pragma once
 
-#include "../board/position.h"
+#include "board/position.h"
+#include <cstdint>
 #include <string>
-#include <fstream>
 #include <vector>
 
-namespace Book {
+// Polyglot (.bin) opening book.
 
-struct BookEntry {
-    uint64_t key;
-    uint16_t move;
-    uint16_t weight;
-    uint32_t learn;
-};
+uint64_t polyglot_key(const Position& pos);
 
-class PolyglotBook {
+class Book {
 public:
-    PolyglotBook() = default;
-    ~PolyglotBook();
-
+    // Reads the whole file.  Returns false (and stays empty) on a bad file.
     bool load(const std::string& path);
-    void close();
-    Move probe(const Position& pos, bool random = true);
+    void clear() { entries_.clear(); }
+    bool loaded() const { return !entries_.empty(); }
+
+    // A legal book move chosen in proportion to its weight, or NULL_MOVE.
+    Move probe(const Position& pos) const;
 
 private:
-    std::ifstream file_;
-    bool is_open_{false};
-    
-    std::vector<BookEntry> find_entries(uint64_t key);
-    Move decode_move(const Position& pos, uint16_t encoded);
+    struct Entry { uint64_t key; uint16_t move; uint16_t weight; };
+    std::vector<Entry> entries_;
 };
-
-extern PolyglotBook g_book;
-extern bool g_use_own_book;
-extern std::string g_book_file;
-
-}

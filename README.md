@@ -10,8 +10,8 @@ A UCI-compliant chess engine built in C++20 with NNUE (Efficiently Updatable Neu
 
 - **Full UCI Protocol** — Compatible with all major chess GUIs (Arena, Cute Chess, etc.)
 - **Advanced Search** — Alpha-beta with iterative deepening, aspiration windows, transposition table, null move pruning, late move reductions, quiescence search
-- **Hybrid Evaluation** — Classical evaluation + HalfKP NNUE with runtime weight loading
-- **Training Pipeline** — End-to-end Python stack for data extraction, feature engineering, training, quantization, and verification
+- **Neural Evaluation** — HalfKP NNUE built into the program, with optional personalities and explanations
+- **Training Pipeline** — End-to-end Python stack for self-play data generation, training, quantization, and verification
 - **Bitboard Move Generation** — Magic bitboards with perft-validated correctness
 - **Modern C++20** — Clean, type-safe codebase with comprehensive test coverage
 
@@ -77,59 +77,37 @@ graph TB
 ```mermaid
 graph LR
     Position[Board Position]
-    Eval[Evaluator]
-    Classical[Classical<br/>Material, PST<br/>Mobility, Safety]
     NNUE[NNUE<br/>HalfKP Net<br/>40960→512→32→1]
-    Weights[weights_v0.bin<br/>MNUE Format]
+    Terms[Positional facts<br/>pawns, mobility, king safety]
     Score[Centipawn Score]
-    
-    Position --> Eval
-    Eval --> Classical
-    Eval --> NNUE
-    Weights -.loaded by.-> NNUE
-    Classical --> Score
-    NNUE --> Score
-    
+    Why[Explanations]
+
+    Position --> NNUE --> Score
+    Position --> Terms
+    Terms -.personality only.-> Score
+    Terms --> Why
+    NNUE --> Why
+
     style NNUE fill:#e1f5ff
-    style Classical fill:#f5ffe1
+    style Terms fill:#f5ffe1
 ```
 
 ### Training Pipeline
 
 ```mermaid
-graph TB
-    PGN[Lichess PGN<br/>≥2200 Elo Games]
-    Extract[extract.py<br/>Filter & Parse]
-    Dataset[Binary Dataset<br/>MDTA Format]
-    Features[features.py<br/>HalfKP Encoding]
-    FeatureFile[Feature File<br/>MFTS Format]
-    Train[train.py<br/>PyTorch + WDL Loss]
-    Model[Trained Model<br/>float32 weights]
-    Quantize[quantize.py<br/>→ int16/int8]
-    Weights[weights_v0.bin<br/>MNUE Format]
-    Verify[verify.py<br/>C++ vs Python]
-    Engine[Minerva Engine]
-    
-    PGN --> Extract
-    Extract --> Dataset
-    Dataset --> Features
-    Features --> FeatureFile
-    FeatureFile --> Train
-    Train --> Model
-    Model --> Quantize
-    Quantize --> Weights
-    Weights --> Verify
-    Verify --> Engine
-    
-    style Train fill:#ffe1f5
-    style Weights fill:#e1f5ff
+graph LR
+    Datagen[datagen<br/>self-play positions] --> Merge[merge_shards.py]
+    Merge --> Train[train.py<br/>PyTorch]
+    Train --> Quantize[quantize.py<br/>int16 / int8]
+    Quantize --> Verify[verify.py<br/>engine vs PyTorch]
+    Verify --> SPRT[SPRT against<br/>current network]
 ```
 
 ## Quick Start
 
 ### Prerequisites
 
-- **C++20 Compiler** — Clang 14+, GCC 11+, or MSVC 2019+
+- **C++20 Compiler** — Clang 14+ or GCC 11+ (MSVC is not supported)
 - **CMake** 3.20+
 - **Python 3.10+** (for training pipeline)
 
@@ -138,7 +116,7 @@ graph TB
 ```bash
 # Clone the repository
 git clone https://github.com/PrajwalAmte/Minerva-A-Modern-Chess-Engine.git
-cd Minerva-A-Modern-Chess-Engine/minerva
+cd Minerva-A-Modern-Chess-Engine
 
 # Build with CMake
 cmake -B build -DCMAKE_BUILD_TYPE=Release
@@ -157,8 +135,9 @@ cmake --build build --config Release -j
 ./build/minerva
 
 # Analyze a position
-echo "position fen r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4
-go depth 12" | ./build/minerva
+# (the sleep keeps input open until the search finishes)
+(echo "position fen r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4"
+ echo "go depth 12"; sleep 5) | ./build/minerva
 
 # Evaluation breakdown for any position
 ./build/explain "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
@@ -173,141 +152,87 @@ go depth 12" | ./build/minerva
 ### Training Your Own NNUE Network
 
 ```bash
-# Setup Python environment
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r training/requirements.txt
+cmake -S . -B build && cmake --build build -j
 
-# Run the full pipeline (requires Lichess PGN database)
-cd training
-bash run_pipeline.sh
-
-# Train the network (M1-optimized, saves everything to external SSD)
-python train.py \
-  --data "/Volumes/Extreme SSD/minerva-data/features_2200.bin" \
-  --run-dir "/Volumes/Extreme SSD/minerva-data/runs/v1" \
-  --epochs 50 --notify
-
-# Quantize and verify
-python quantize.py \
-  --checkpoint "/Volumes/Extreme SSD/minerva-data/runs/v1/best.pt" \
-  --output "/Volumes/Extreme SSD/minerva-data/weights_v1.bin"
-python verify.py \
-  --bin "/Volumes/Extreme SSD/minerva-data/weights_v1.bin" \
-  --checkpoint "/Volumes/Extreme SSD/minerva-data/runs/v1/best.pt" \
-  --engine ../build/explain
+# self-play data -> training -> export -> verification (resumable, takes hours to days on an M1)
+mkdir -p ~/minerva-data/bin && cp build/datagen build/explain ~/minerva-data/bin/
+PY=$PWD/.venv/bin/python bash scripts/full_run.sh
 ```
+
+The built-in network generates the data for the next one. To use a new network,
+replace `nnue/minerva.nnue` and rebuild, or try it first with the `NNUEFile` option.
 
 ## Project Structure
 
 ```
-minerva/
+.
 ├── board/           # Board representation, FEN parsing
 ├── core/            # Bitboards, Zobrist hashing, types
-├── eval/            # Classical + NNUE evaluation
+├── eval/            # Network score, positional terms, personalities
 ├── movegen/         # Attack tables, magic bitboards, move generation
-├── nnue/            # NNUE inference (C++)
-├── search/          # Alpha-beta search, transposition table
-├── uci/             # UCI protocol implementation
-├── tools/           # Utilities (perft, explain)
+├── nnue/            # NNUE inference and the built-in network
+├── search/          # Alpha-beta search, transposition table, personalities
+├── uci/             # UCI protocol
+├── third_party/     # Fathom (tablebase probing, MIT)
+├── tools/           # perft, explain, datagen
 ├── tests/           # Unit tests (Catch2)
-└── training/        # Python training pipeline
-    ├── extract.py       # PGN → binary dataset
-    ├── features.py      # FEN → HalfKP features
-    ├── model.py         # PyTorch NNUE model
-    ├── train.py         # Training loop
-    ├── quantize.py      # Float32 → int16/int8
-    ├── verify.py        # C++/Python verification
-    ├── selfplay.sh      # Self-play generation
-    └── rescore.py       # Stockfish rescoring
+├── scripts/         # training, SPRT, feature ablation, SPSA tuning
+└── training/
+    ├── core/        # model.py, dataset.py, train.py
+    └── utils/       # merge_shards.py, quantize.py, verify.py
 ```
 
-## Development Status
+## Current State
 
-| Phase | Status | Description |
-|-------|--------|-------------|
-| Phase 1 | Complete | Board representation, move generation, perft validation |
-| Phase 2 | Complete | Basic alpha-beta search, UCI protocol |
-| Phase 3 | Complete | Advanced search (TT, killers, LMR, NMP, aspiration) |
-| Phase 4 | Complete | Classical evaluation (8 components) |
-| Phase 5 | Complete | NNUE integration with runtime weight loading |
-| Phase 6a | Complete | Data collection pipeline |
-| Phase 6b | Complete | Feature extraction (HalfKP) |
-| Phase 6c | Complete | Training loop (PyTorch + WDL loss) |
-| Phase 6d | Complete | Quantization & export (MNUE format) |
-| Phase 6e | Complete | Iterative bootstrap (self-play) |
-| Phase 7 |  Planned | Performance optimization (AVX2, BMI2, Lazy SMP) |
-| Phase 8 |  Planned | Personality system (SPSA tuning) |
-| Phase 9 |  Planned | Hardening & release |
-
-## Performance Benchmarks
-
-**Platform:** Apple M-series ARM64, single thread, Release build (`-O3 -march=native -flto`)
-
-| Depth | Nodes | Time (ms) | NPS |
-|-------|-------|-----------|-----|
-| 10 | 19,204 | 21 | ~914k |
-| 12 | 42,251 | 43 | ~983k |
-| 14 | 160,064 | 163 | ~982k |
-
-**Perft Results:**
-
-| Position | Depth | Expected | Result |
-|----------|-------|----------|--------|
-| Startpos | 6 | 119,060,324 | Exact |
-| Kiwipete | 5 | 193,690,690 | Exact |
-| Position 3 | 5 | 674,624 | Exact |
-| Position 4 | 5 | 15,833,292 | Exact |
+| Area | State |
+|------|-------|
+| Search | Alpha-beta/PVS, TT (2-bucket), NMP, LMR, razoring, reverse futility, LMP, SEE pruning, singular extensions, ProbCut, IID, aspiration windows. Each has a UCI toggle for ablation testing. |
+| Evaluation | Neural network only. Positional terms feed explanations and personalities, not the default score. |
+| NNUE | HalfKP 40960→512→32→1, incremental accumulators, NEON `sdot` on arm64 with a portable fallback. Built into the program; `NNUEFile` loads another. |
+| Network strength | Trained on 30M self-play positions, it beat the hand-written evaluation it replaced: +48 ± 23 Elo at 8+0.08 (756 games, SPRT passed) and +12 ± 23 at 5+0.05 (600 games). A second network (mirror augmentation, weight decay, matched schedule; validation loss 0.00764) then beat that one by +80 ± 23 at 8+0.08 (600 games) and is the built-in one. |
+| Rating | Against Stockfish 19 with its strength limit (`UCI_Elo`), 8+0.08, one thread each, 300 games per level: +40 ± 33 against the 2400 setting, −70 ± 36 against 2600 and −215 ± 40 against 2800. That puts Minerva at about **2500** on that scale. Stockfish's limited levels are only an approximation of rating lists, so treat it as a rough guide, not a rating. |
+| Personalities | `Aggressive` / `Positional` / `Defensive` lean the score towards certain positional terms and change some search parameters. Against Default (600 games each): Aggressive -12 ± 20 Elo, Positional -23 ± 20, Defensive -35 ± 21. |
+| Extras | `MultiPV`, `Skill` (human-like move choice), `ExplainMove`, `Contempt`. |
+| Lazy SMP | Threads share a lockless transposition table (`key ^ data` check on atomic words). |
+| Opening book | Polyglot `.bin` books: set `BookFile` and `OwnBook`. No book is shipped. |
+| Tablebases | Syzygy via [Fathom](https://github.com/jdart1/Fathom): set `SyzygyPath` to a folder of `.rtbw` / `.rtbz` files. |
 
 ## Testing
 
 ```bash
-# Run all unit tests
-./build/minerva_tests
-
-# Run perft validation suite
-./build/perft
-
-# Evaluation breakdown for a position
-./build/explain [--nnue weights.bin] [FEN]
+cmake -S . -B build && cmake --build build -j
+./build/minerva_tests                      # unit tests
+./build/minerva bench 10                   # node-count signature
+./build/minerva bench 10 other.nnue        # same with another network
+bash scripts/sprt.sh NEW BASE openings.epd # SPRT via fastchess / cutechess-cli
+OPENINGS=openings.epd bash scripts/ablate.sh build/minerva    # worth of each search technique
+python3 scripts/spsa.py --engine build/minerva --openings openings.epd   # tune search constants
 ```
 
-**Test Coverage:** 163,945 assertions across 48 test cases (all passing)
+`bench` is deterministic: a speed-only change must leave the node count identical.
+A change to search or evaluation should be validated with an SPRT, not by intuition.
 
-## NNUE Architecture
+## Performance Benchmarks
 
-```
-Input:  40,960 sparse HalfKP features (king × piece × square)
-L1:     512 neurons × 2 perspectives (White/Black)
-        Activation: ClippedReLU [0, 127]
-L2:     32 neurons
-        Activation: ClippedReLU [0, 127]
-L3:     1 output neuron (centipawns)
+**Platform:** Apple M-series ARM64, single thread, Release build (`-O3 -march=native -flto`), `bench 10`
 
-Total Parameters: 21,005,377
-Quantization: int16 (L1), int8 (L2, L3)
-Binary Format: MNUE v1 with FNV-1a architecture hash
-```
-
-## UCI Options
-
-```
-option name Hash type spin default 64 min 1 max 65536
-option name NNUEFile type string default <empty>
-```
+| Nodes | NPS |
+|-------|-----|
+| 1,021,973 | ~0.6M |
 
 ## Documentation
 
-- **[CODEBASE.md](CODEBASE.md)** — Code structure and module responsibilities
 - **[LEARNING.md](LEARNING.md)** — Lessons learned and best practices
 
 ## Contributing
 
 Contributions are welcome! Areas of interest:
-- Performance optimizations (AVX2, BMI2, Lazy SMP)
-- Opening book integration
-- Endgame tablebase support
-- Additional search heuristics (singular extensions, multi-cut, etc.)
+- Performance optimizations (AVX2, BMI2, search scaling across threads)
+- A stronger network (better training data)
+- SPSA tuning and ablation SPRTs of each search technique
 - Extended personality profiles
 
 ## License
@@ -318,6 +243,5 @@ MIT License — see [LICENSE](LICENSE) file for details.
 
 - **Stockfish** — Reference implementation and search techniques
 - **Chess Programming** — chessprogramming.org knowledge base and algorithm references
-- **Lichess** — Open PGN database for training data
 - **python-chess** — PGN parsing and position manipulation
 - **PyTorch** — Neural network training framework

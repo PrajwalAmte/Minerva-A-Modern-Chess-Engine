@@ -3,6 +3,7 @@
 #include "core/types.h"
 #include "core/bitboard.h"
 #include "core/zobrist.h"
+#include "nnue/nnue_arch.h"
 #include <array>
 #include <cstdint>
 #include <string>
@@ -29,6 +30,16 @@ struct StateInfo {
 
     // Pointer to previous state (for undo)
     StateInfo*  prev = nullptr;
+
+    // NNUE incremental-update bookkeeping.  make_move records which pieces
+    // changed (kings included); the accumulator is filled lazily on evaluation.
+    // dirty_from/dirty_to == SQ_NONE means the piece was added/removed.
+    int         dirty_n = 0;
+    Piece       dirty_piece[3];
+    Square      dirty_from[3];
+    Square      dirty_to[3];
+    bool        acc_computed[2] = {false, false};   // [WHITE], [BLACK]
+    NNUEAccumulator acc;
 };
 
 // Position — the board state.
@@ -61,7 +72,7 @@ public:
     [[nodiscard]] int     castling_rights()   const { return si_->castling_rights; }
     [[nodiscard]] Square  ep_square()         const { return si_->ep_square; }
     [[nodiscard]] int     halfmove_clock()    const { return si_->halfmove_clock; }
-    [[nodiscard]] const StateInfo* si_ptr()  const { return si_; }
+    [[nodiscard]] const StateInfo* state_ptr()  const { return si_; }
     [[nodiscard]] int     fullmove_number()   const { return fullmove_; }
     [[nodiscard]] uint64_t hash()             const { return si_->hash; }
 

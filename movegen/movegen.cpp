@@ -12,16 +12,81 @@ static void push_moves(const Position& pos, MoveList& list,
     }
 }
 
-// Legality check: make the move, check if king is in check, undo it.
-// This is the simple, correct fallback. Hot-path optimization can follow.
-static bool is_legal(Position& pos, Move m) {
-    StateInfo si;
-    pos.make_move(m, si);
-    bool legal = !pos.attacked_by(pos.king_square(flip(pos.side_to_move())),
-                                   pos.side_to_move());
-    pos.undo_move(m);
-    return legal;
-}
+// Checkers and pins are computed once per position, so most moves are accepted
+// or rejected with a few bit tests instead of being played on the board.
+struct Legality {
+    Color    us, them;
+    Square   ksq;
+    Bitboard checkers = 0;
+    Bitboard pinned   = 0;
+    Bitboard evasion  = ~0ULL;   // where a non-king move must land
+    Bitboard pin_ray[64];        // valid only for squares in 'pinned'
+
+    explicit Legality(const Position& pos)
+        : us(pos.side_to_move()), them(flip(us)), ksq(pos.king_square(us)) {
+        const Bitboard occ = pos.pieces();
+        checkers = (Attacks::pawn_attacks[us][ksq] & pos.pieces(them, PAWN))
+                 | (Attacks::knight_attacks[ksq]   & pos.pieces(them, KNIGHT));
+        Bitboard block = 0;
+
+        auto scan = [&](Bitboard snipers, auto attacks) {
+            while (snipers) {
+                const Square   sq      = pop_lsb(snipers);
+                const Bitboard between = attacks(ksq, sq_bb(sq)) & attacks(sq, sq_bb(ksq));
+                const Bitboard blockers = between & occ;
+                if (!blockers) {
+                    checkers |= sq_bb(sq);
+                    block    |= between;
+                } else if (!(blockers & (blockers - 1)) && (blockers & pos.pieces(us))) {
+                    pinned |= blockers;
+                    pin_ray[lsb(blockers)] = between | sq_bb(sq);
+                }
+            }
+        };
+        scan(Attacks::rook_attacks(ksq, 0)   & pos.pieces(them, ROOK, QUEEN),
+             [](Square s, Bitboard o) { return Attacks::rook_attacks(s, o); });
+        scan(Attacks::bishop_attacks(ksq, 0) & pos.pieces(them, BISHOP, QUEEN),
+             [](Square s, Bitboard o) { return Attacks::bishop_attacks(s, o); });
+
+        if (checkers)
+            evasion = (checkers & (checkers - 1)) ? 0 : (checkers | block);
+    }
+
+    bool is_legal(Position& pos, Move m) const {
+        const Square from = m.from(), to = m.to();
+
+        if (from == ksq) {
+            // Castling squares were verified during generation.
+            if (m.is_castle()) return true;
+            // Remove the king so sliders see through its old square.
+            const Bitboard occ = (pos.pieces() ^ sq_bb(ksq)) | sq_bb(to);
+            return !attacked_with_capture(pos, to, occ);
+        }
+
+        // En passant removes two pawns from one line; rare enough to just play it.
+        if (m.is_en_passant()) {
+            StateInfo si;
+            pos.make_move(m, si);
+            const bool ok = !pos.attacked_by(ksq, them);
+            pos.undo_move(m);
+            return ok;
+        }
+
+        if (!(evasion & sq_bb(to))) return false;
+        return !(pinned & sq_bb(from)) || (pin_ray[from] & sq_bb(to));
+    }
+
+    // King destination: an enemy piece standing on 'to' is captured, so it no
+    // longer attacks.
+    bool attacked_with_capture(const Position& pos, Square to, Bitboard occ) const {
+        const Bitboard alive = ~sq_bb(to);
+        return (Attacks::pawn_attacks[us][to] & pos.pieces(them, PAWN)   & alive)
+            || (Attacks::knight_attacks[to]   & pos.pieces(them, KNIGHT) & alive)
+            || (Attacks::king_attacks[to]     & pos.pieces(them, KING))
+            || (Attacks::bishop_attacks(to, occ) & pos.pieces(them, BISHOP, QUEEN) & alive)
+            || (Attacks::rook_attacks(to, occ)   & pos.pieces(them, ROOK, QUEEN)   & alive);
+    }
+};
 
 // Pawn move generation helper — adds promotion variants
 static void push_pawn_move(MoveList& list, Square from, Square to, bool is_promo, bool is_cap) {
@@ -200,34 +265,25 @@ static void generate_pseudo(const Position& pos, MoveList& list, bool captures_o
 
 // Public API
 
-int generate_legal(const Position& pos, MoveList& list) {
-    // Generate pseudo-legal moves directly into 'list', then filter in place.
-    // Avoids a second MoveList on the stack (saves 1 KB per call frame).
-    Position& mutable_pos = const_cast<Position&>(pos);
-
-    list.size = 0;
-    generate_pseudo(pos, list, false);
-
+static int filter_legal(Position& pos, MoveList& list) {
+    const Legality info(pos);
     int legal = 0;
-    for (int i = 0; i < list.size; ++i) {
-        if (is_legal(mutable_pos, list.moves[i]))
+    for (int i = 0; i < list.size; ++i)
+        if (info.is_legal(pos, list.moves[i]))
             list.moves[legal++] = list.moves[i];
-    }
     list.size = legal;
     return legal;
 }
 
-int generate_captures(const Position& pos, MoveList& list) {
-    Position& mutable_pos = const_cast<Position&>(pos);
+int generate_legal(const Position& pos, MoveList& list) {
+    // Generate pseudo-legal moves directly into 'list', then filter in place.
+    list.size = 0;
+    generate_pseudo(pos, list, false);
+    return filter_legal(const_cast<Position&>(pos), list);
+}
 
+int generate_captures(const Position& pos, MoveList& list) {
     list.size = 0;
     generate_pseudo(pos, list, true);
-
-    int legal = 0;
-    for (int i = 0; i < list.size; ++i) {
-        if (is_legal(mutable_pos, list.moves[i]))
-            list.moves[legal++] = list.moves[i];
-    }
-    list.size = legal;
-    return legal;
+    return filter_legal(const_cast<Position&>(pos), list);
 }
